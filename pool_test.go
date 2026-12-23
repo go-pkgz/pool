@@ -1474,6 +1474,30 @@ func TestPool_PoolCompletion(t *testing.T) {
 			"pool completion should not be called on context cancellation")
 	})
 
+	t.Run("expired caller deadline still runs pool completion", func(t *testing.T) {
+		var completeCalled atomic.Bool
+		worker := WorkerFunc[string](func(ctx context.Context, _ string) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		p := New[string](1, worker).
+			WithPoolCompleteFn(func(context.Context) error {
+				completeCalled.Store(true)
+				return nil
+			})
+
+		require.NoError(t, p.Go(ctx))
+		p.Submit("test")
+
+		err := p.Close(context.Background())
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.True(t, completeCalled.Load(),
+			"pool completion should be called when the caller's deadline expires")
+	})
+
 	t.Run("cancellation racing with channel close", func(t *testing.T) {
 		// cancelling mid-submit makes Submit drop the rest of the items. workers may still
 		// drain the closed channels before they notice the cancelled context, so the run has
