@@ -453,7 +453,11 @@ func (p *WorkerGroup[T]) finishWorker(ctx context.Context, id int, worker Worker
 	// pool completion should be called when this is the last worker regardless of error state,
 	// except when the caller cancelled. checked on callerCtx rather than on lastErr, which also
 	// carries the errgroup's cancellation after a peer worker failed
-	if activeWorkers == 0 && p.poolCompleteFn != nil && !errors.Is(p.callerCtx.Err(), context.Canceled) {
+	ctxErr := p.callerCtx.Err()
+	if lastErr == nil && activeWorkers == 0 && p.poolCompleteFn != nil && errors.Is(ctxErr, context.Canceled) {
+		lastErr = ctxErr // cancelled while workerCompleteFn was running, the skipped completion has to be reported
+	}
+	if activeWorkers == 0 && p.poolCompleteFn != nil && !errors.Is(ctxErr, context.Canceled) {
 		cctx := completionCtx{Context: p.callerCtx, values: context.WithoutCancel(ctx)}
 		//nolint:contextcheck // callerCtx is deliberate, it is the only context the caller alone controls
 		if e := p.poolCompleteFn(cctx); e != nil {

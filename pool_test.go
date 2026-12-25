@@ -2094,3 +2094,27 @@ func TestPool_SubmitAfterCancel(t *testing.T) {
 		})
 	}
 }
+
+func TestPool_CancelInWorkerCompletion(t *testing.T) {
+	for _, continueOnError := range []bool{false, true} {
+		t.Run(fmt.Sprintf("continue on error %v", continueOnError), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			p := New[string](1, WorkerFunc[string](func(context.Context, string) error { return nil })).
+				WithWorkerCompleteFn(func(context.Context, int, Worker[string]) error {
+					cancel()
+					return nil
+				}).
+				WithPoolCompleteFn(func(context.Context) error {
+					t.Error("pool completion called after the cancellation")
+					return nil
+				})
+			if continueOnError {
+				p.WithContinueOnError()
+			}
+			require.NoError(t, p.Go(ctx))
+			p.Submit("test")
+			require.EqualError(t, p.Close(context.Background()), "total errors: 0, last error: context canceled")
+		})
+	}
+}
