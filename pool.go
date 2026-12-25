@@ -445,8 +445,9 @@ func (p *WorkerGroup[T]) finishWorker(ctx context.Context, id int, worker Worker
 	// except when the caller cancelled. checked on callerCtx rather than on lastErr, which also
 	// carries the errgroup's cancellation after a peer worker failed
 	if activeWorkers == 0 && p.poolCompleteFn != nil && !errors.Is(p.callerCtx.Err(), context.Canceled) {
+		cctx := completionCtx{Context: p.callerCtx, values: context.WithoutCancel(ctx)}
 		//nolint:contextcheck // callerCtx is deliberate, it is the only context the caller alone controls
-		if e := p.poolCompleteFn(newCompletionCtx(p.callerCtx, ctx)); e != nil {
+		if e := p.poolCompleteFn(cctx); e != nil {
 			p.completeErr = fmt.Errorf("complete pool func for %d failed: %w", id, e)
 		}
 	}
@@ -464,11 +465,6 @@ func (p *WorkerGroup[T]) finishWorker(ctx context.Context, id int, worker Worker
 type completionCtx struct {
 	context.Context // caller's context: Deadline, Done, Err
 	values          context.Context
-}
-
-// newCompletionCtx makes the completion context from the caller's and the worker's contexts
-func newCompletionCtx(callerCtx, workerCtx context.Context) completionCtx {
-	return completionCtx{Context: callerCtx, values: context.WithoutCancel(workerCtx)}
 }
 
 // Value returns the worker context's value for key, falling back to the caller's context. the
