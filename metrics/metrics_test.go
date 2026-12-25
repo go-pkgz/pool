@@ -401,6 +401,19 @@ func TestStats_DerivedValues(t *testing.T) {
 		assert.InDelta(t, 0.67, stats.Utilization, 0.01, "should calculate utilization")
 	})
 
+	t.Run("utilization of several workers", func(t *testing.T) {
+		m := New(4)
+		for i := range m.workerStats {
+			m.workerStats[i].ProcessingTime = time.Duration(i+1) * time.Second
+			m.workerStats[i].WaitTime = time.Second
+		}
+
+		stats := m.GetStats()
+		assert.Equal(t, 4*time.Second, stats.ProcessingTime, "the busiest worker")
+		assert.Equal(t, 4*time.Second, stats.WaitTime, "all workers")
+		assert.InDelta(t, 10./14, stats.Utilization, 0.0001, "10s of work and 4s of waiting")
+	})
+
 	t.Run("string format with derived stats", func(t *testing.T) {
 		stats := Stats{
 			Processed:      100,

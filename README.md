@@ -442,7 +442,7 @@ The `GetStats()` method returns a comprehensive `Stats` structure with the follo
 - `AvgLatency` - average wall-clock time per item (max ProcessingTime across workers / Processed)
 - `ErrorRate` - percentage of items that failed (Errors / Total)
 - `DroppedRate` - percentage of items dropped (Dropped / Total)
-- `Utilization` - percentage of time spent processing vs waiting (ProcessingTime / (ProcessingTime + WaitTime))
+- `Utilization` - percentage of time all workers spent processing vs waiting (sum of processing times / (sum of processing times + WaitTime)). `ProcessingTime` has the time of the busiest worker only
 
 Example usage:
 ```go
