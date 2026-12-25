@@ -50,6 +50,13 @@ type WorkerGroup[T any] struct {
 	// written by the last worker to finish, read once eg.Wait has returned
 	completeErr error
 
+	// errors of the workers if the pool continues on error. not returned to the errgroup, which would
+	// cancel the other workers on the first one. read once eg.Wait has returned
+	errsMu    sync.Mutex
+	totalErrs int   // number of failed items
+	lastErr   error // error of the last failed item
+	finishErr error // errors of workerCompleteFn
+
 	sendMu sync.Mutex
 }
 
@@ -321,7 +328,6 @@ type workerRequest[T any] struct {
 // workerProc is a worker goroutine function, reads from the input channel and processes records
 func (p *WorkerGroup[T]) workerProc(wCtx context.Context, r workerRequest[T]) func() error {
 	return func() error {
-		var lastErr error
 		var totalErrs int
 
 		initEndTmr := r.m.StartTimer(r.id, metrics.TimerInit)
@@ -345,10 +351,11 @@ func (p *WorkerGroup[T]) workerProc(wCtx context.Context, r workerRequest[T]) fu
 				lastActivity = time.Now() // update after processing completes
 				r.m.IncErrors(r.id)
 				totalErrs++
+				err = fmt.Errorf("worker %d failed: %w", r.id, err)
 				if !p.continueOnError {
-					return fmt.Errorf("worker %d failed: %w", r.id, err)
+					return err
 				}
-				lastErr = fmt.Errorf("worker %d failed: %w", r.id, err)
+				p.addItemError(err)
 				return nil // continue on error
 			}
 			procEndTmr()
@@ -368,12 +375,13 @@ func (p *WorkerGroup[T]) workerProc(wCtx context.Context, r workerRequest[T]) fu
 				if err := worker.Do(wCtx, v); err != nil {
 					r.m.IncErrors(r.id)
 					totalErrs++
+					err = fmt.Errorf("worker %d failed: %w", r.id, err)
 					if !p.continueOnError {
 						procEndTmr()
 						lastActivity = time.Now() // update after processing completes
-						return fmt.Errorf("worker %d failed: %w", r.id, err)
+						return err
 					}
-					lastErr = fmt.Errorf("worker %d failed: %w", r.id, err)
+					p.addItemError(err)
 					continue
 				}
 				r.m.IncProcessed(r.id)
@@ -393,16 +401,12 @@ func (p *WorkerGroup[T]) workerProc(wCtx context.Context, r workerRequest[T]) fu
 				// select may pick the closed channels over a ready wCtx.Done(), so caller's
 				// cancellation has to be reported here as well, otherwise an aborted run looks
 				// successful. checked on callerCtx, as wCtx is also cancelled by a failing worker
-				if ctxErr := p.callerCtx.Err(); ctxErr != nil {
-					lastErr = errors.Join(lastErr, ctxErr)
-				}
-				return p.finishWorker(wCtx, r.id, worker, lastErr, totalErrs)
+				return p.finishWorker(wCtx, r.id, worker, p.callerCtx.Err(), totalErrs)
 			}
 
 			select {
 			case <-wCtx.Done():
-				// join, so the reported error doesn't depend on which exit the worker took
-				return p.finishWorker(wCtx, r.id, worker, errors.Join(lastErr, wCtx.Err()), totalErrs)
+				return p.finishWorker(wCtx, r.id, worker, wCtx.Err(), totalErrs)
 
 			case v, ok := <-r.inCh:
 				if !ok {
@@ -432,8 +436,11 @@ func (p *WorkerGroup[T]) finishWorker(ctx context.Context, id int, worker Worker
 	if p.workerCompleteFn != nil && (lastErr == nil || p.continueOnError) {
 		wrapFinTmr := p.metrics.StartTimer(id, metrics.TimerWrap)
 		if e := p.workerCompleteFn(ctx, id, worker); e != nil {
-			if lastErr == nil {
-				lastErr = fmt.Errorf("complete worker func for %d failed: %w", id, e)
+			e = fmt.Errorf("complete worker func for %d failed: %w", id, e)
+			if p.continueOnError {
+				p.addFinishError(e)
+			} else {
+				lastErr = e
 			}
 		}
 		wrapFinTmr()
@@ -452,10 +459,25 @@ func (p *WorkerGroup[T]) finishWorker(ctx context.Context, id int, worker Worker
 		}
 	}
 
-	if lastErr != nil {
-		return fmt.Errorf("total errors: %d, last error: %w", totalErrs, lastErr)
+	if lastErr == nil || p.continueOnError {
+		return lastErr // of a pool that continues on error, it is the caller's cancellation only
 	}
-	return nil
+	return fmt.Errorf("total errors: %d, last error: %w", totalErrs, lastErr)
+}
+
+// addItemError records the error of a failed item for waitWorkers
+func (p *WorkerGroup[T]) addItemError(err error) {
+	p.errsMu.Lock()
+	defer p.errsMu.Unlock()
+	p.totalErrs++
+	p.lastErr = err
+}
+
+// addFinishError records the error of workerCompleteFn for waitWorkers
+func (p *WorkerGroup[T]) addFinishError(err error) {
+	p.errsMu.Lock()
+	defer p.errsMu.Unlock()
+	p.finishErr = joinErrors(p.finishErr, err)
 }
 
 // completionCtx is the context of the pool completion callback. cancellation, deadline and cause
@@ -477,18 +499,26 @@ func (c completionCtx) Value(key any) any {
 	return c.Context.Value(key)
 }
 
-// waitWorkers waits for every worker and adds the pool completion error, which the errgroup
-// cannot carry because it keeps the first error only. A lone error is returned as is, a join
-// of one would hide it from errors.Unwrap.
+// waitWorkers waits for every worker and adds the errors the errgroup doesn't have, the ones of a pool
+// that continues on error and the pool completion error
 func (p *WorkerGroup[T]) waitWorkers() error {
 	err := p.eg.Wait()
-	if p.completeErr == nil {
-		return err
+	if p.continueOnError {
+		if err = joinErrors(p.lastErr, p.finishErr, err); err != nil {
+			err = fmt.Errorf("total errors: %d, last error: %w", p.totalErrs, err)
+		}
 	}
-	if err == nil {
-		return p.completeErr
+	return joinErrors(err, p.completeErr)
+}
+
+// joinErrors joins errors like errors.Join, but returns a lone error as is, a join of one would
+// hide it from errors.Unwrap
+func joinErrors(errs ...error) error {
+	errs = slices.DeleteFunc(errs, func(err error) bool { return err == nil })
+	if len(errs) == 1 {
+		return errs[0]
 	}
-	return errors.Join(err, p.completeErr)
+	return errors.Join(errs...)
 }
 
 // Close pool. Has to be called by consumer as the indication of "all records submitted".
