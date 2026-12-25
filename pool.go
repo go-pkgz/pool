@@ -53,7 +53,7 @@ type WorkerGroup[T any] struct {
 	sendMu sync.Mutex
 }
 
-// Worker is the interface that wraps the Submit method.
+// Worker is the interface that wraps the Do method.
 type Worker[T any] interface {
 	Do(ctx context.Context, v T) error
 }
@@ -136,9 +136,10 @@ func NewStateful[T any](size int, maker func() Worker[T]) *WorkerGroup[T] {
 	return res
 }
 
-// WithWorkerChanSize sets channel buffer size for each worker.
+// WithWorkerChanSize sets channel buffer size: of each worker's channel with WithChunkFn,
+// of the single channel shared by all workers without it.
 // Larger sizes can help with bursty workloads but increase memory usage.
-// Default: 1
+// Default: 1 for a worker's channel, pool size for the shared channel
 func (p *WorkerGroup[T]) WithWorkerChanSize(size int) *WorkerGroup[T] {
 	p.workerChanSize = max(size, 1)
 
@@ -155,15 +156,17 @@ func (p *WorkerGroup[T]) WithWorkerChanSize(size int) *WorkerGroup[T] {
 	return p
 }
 
-// WithWorkerCompleteFn sets callback executed on worker completion.
-// Useful for cleanup or finalization of worker resources.
+// WithWorkerCompleteFn sets callback executed when a worker completes without an error.
+// A worker stopped by an error or a canceled context doesn't get it, unless WithContinueOnError is set.
+// Useful for finalization of worker resources.
 // Default: none (disabled)
 func (p *WorkerGroup[T]) WithWorkerCompleteFn(fn WorkerCompleteFn[T]) *WorkerGroup[T] {
 	p.workerCompleteFn = fn
 	return p
 }
 
-// WithPoolCompleteFn sets callback executed once when all workers are done
+// WithPoolCompleteFn sets callback executed once when all workers are done.
+// Skipped if the context passed to Go was canceled, but not if its deadline expired.
 func (p *WorkerGroup[T]) WithPoolCompleteFn(fn GroupCompleteFn[T]) *WorkerGroup[T] {
 	p.poolCompleteFn = fn
 	return p
@@ -491,7 +494,7 @@ func (p *WorkerGroup[T]) waitWorkers() error {
 	return errors.Join(err, p.completeErr)
 }
 
-// Close pool. Has to be called by consumer as the indication of "all records submitted".
+// Close pool. Has to be called by producer as the indication of "all records submitted".
 // The call is blocking till all processing completed by workers or context is cancelled.
 // After this call pool can't be reused. Returns an error if any happened during the run.
 // Note: Close always closes channels to ensure workers can exit, even if context times out.
@@ -559,7 +562,7 @@ func (p *WorkerGroup[T]) flushAccumulators(ctx context.Context) error {
 	return nil
 }
 
-// Wait till workers completed and the result channel closed.
+// Wait till all workers completed.
 // Respects context cancellation and timeouts.
 func (p *WorkerGroup[T]) Wait(ctx context.Context) error {
 	// if context already cancelled, return immediately
@@ -593,6 +596,7 @@ type Middleware[T any] func(Worker[T]) Worker[T]
 // in the same order as they are provided, matching the HTTP middleware pattern in Go.
 // The first middleware is the outermost wrapper, and the last middleware is the
 // innermost wrapper closest to the original worker.
+// Each call to Use wraps the result of the previous calls, so middlewares added by a later call run first.
 func (p *WorkerGroup[T]) Use(middlewares ...Middleware[T]) *WorkerGroup[T] {
 	if len(middlewares) == 0 {
 		return p

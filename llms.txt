@@ -51,8 +51,8 @@ Don't use if:
 ```go
 p := pool.New[T](workers, worker).
     WithBatchSize(10).                  // batch items before processing
-    WithWorkerChanSize(100).            // buffer size per worker
-    WithChunkFn(func(v T) string {...}) // route by key (consistent hashing)
+    WithWorkerChanSize(100).            // buffer size of each worker channel, or of the shared one
+    WithChunkFn(func(v T) string {...}). // route by key (hash of the key)
     WithContinueOnError().              // don't stop on first error
     WithWorkerCompleteFn(fn).           // called when each worker finishes
     WithPoolCompleteFn(fn)              // called when ALL workers finish
@@ -159,7 +159,7 @@ stats.Utilization  // worker busy percentage
 | examples/tokenizer_stateful/ | Stateful workers with per-worker state |
 | examples/tokenizer_stateless/ | Stateless workers with collector |
 | examples/collector_errors/ | Error collection and categorization |
-| examples/middleware/ | All built-in middleware demonstrated |
+| examples/middleware/ | Built-in middleware except Timeout, and a custom one |
 | examples/direct_chain/ | Multi-stage pipeline with Send() |
 | examples/collectors_chain/ | Pipeline with collectors |
 | examples/parallel_files/ | Chunk-based file processing |

@@ -17,7 +17,7 @@ This is simpler than the stateful approach when:
 ## Installation
 
 ```bash
-# assuming you are in go-pkgz/pool/examples/tokenizer
+# assuming you are in go-pkgz/pool/examples/tokenizer_stateless
 go build
 ```
 
@@ -74,12 +74,12 @@ for word := range collector.Iter() {
 
 ```
 File Reader         Worker Pool         Collector         Word Counter
-(main goroutine) → (N workers)   →   (shared channel) → (main goroutine)
+(own goroutine)  → (N workers)   →   (shared channel) → (main goroutine)
 reads lines        tokenize text      buffers words      counts frequencies
 ```
 
 The program flow:
-1. Main goroutine reads file line by line
+1. A separate goroutine reads file line by line
 2. Pool distributes lines to worker functions
 3. Workers break lines into words and submit to shared collector
 4. Main goroutine counts word frequencies from collector

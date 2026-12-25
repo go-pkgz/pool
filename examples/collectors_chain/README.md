@@ -40,8 +40,8 @@ The implementation demonstrates several key concepts:
 1. Pool Type Definition:
    ```go
    type counterPool struct {
-       *pool.WorkerGroup[stringData]      // processes input type
-       collector *pool.Collector[countData] // produces output type
+       *pool.WorkerGroup[stringData] // processes input type
+       *pool.Collector[countData]    // produces output type
    }
    ```
 
@@ -54,7 +54,7 @@ The implementation demonstrates several key concepts:
                // process data and submit to collector
                return nil
            }))
-       return &counterPool{WorkerGroup: p, collector: collector}
+       return &counterPool{WorkerGroup: p, Collector: collector}
    }
    ```
 
@@ -64,12 +64,17 @@ The implementation demonstrates several key concepts:
    multiplier := newMultiplierPool(ctx, 4)
    squares := newSquarePool(ctx, 4)
 
+   counter.Go(ctx)
+   multiplier.Go(ctx)
+   squares.Go(ctx)
+
    // pipe data between pools
    go func() {
-       for v := range counter.collector.Iter() {
-           multiplier.Submit(v)
+       for v := range counter.Iter() {
+           multiplier.WorkerGroup.Submit(v)
        }
-       multiplier.Close(ctx)
+       multiplier.WorkerGroup.Close(ctx)
+       multiplier.Collector.Close()
    }()
    ```
 
@@ -121,14 +126,14 @@ stringData     → countData → multipliedData → finalData
 
 ```
 submitting: "alabama"
-counted 'a' in "alabama" -> 4, duration: 123ms
-multiplied: 4 -> 40 (src: "alabama", processing time: 234ms)
-squared: 40 -> 1600 (src: "alabama", processing time: 345ms)
+counted 'a' in "alabama" -> 4, duration: 7.837542ms
+multiplied: 4 -> 40 (src: "alabama", processing time: 17.702042ms)
+squared: 40 -> 1600 (src: "alabama", processing time: 22.178584ms)
 
 metrics:
-counter: processed:11, errors:0, workers:2
-multiplier: processed:6, errors:0, workers:4
-squares: processed:6, errors:0, workers:4
+counter: [processed:14, rate:341.2/s, avg_latency:1ms, proc:17ms, wait:19ms, init:0s, total:41ms, utilization:47.7%]
+multiplier: [processed:11, rate:268.2/s, avg_latency:1ms, proc:13ms, wait:82ms, init:0s, total:41ms, utilization:13.8%]
+squares: [processed:11, rate:268.2/s, avg_latency:1ms, proc:16ms, wait:117ms, init:0s, total:41ms, utilization:12.0%]
 ```
 
 ## Notes

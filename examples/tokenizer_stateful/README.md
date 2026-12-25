@@ -79,7 +79,7 @@ The stateful approach is better because:
 ## Install
 
 ```bash
-# assuming you are in go-pkgz/pool/examples/tokenizer
+# assuming you are in go-pkgz/pool/examples/tokenizer_stateful
 go build
 ```
 
@@ -151,7 +151,7 @@ The example demonstrates true stateful worker usage in go-pkgz/pool:
 
 3. Result collection using completion callback:
    ```go
-   WithCompleteFn(func(ctx context.Context, id int, w pool.Worker[string]) error {
+   p.WithWorkerCompleteFn(func(ctx context.Context, id int, w pool.Worker[string]) error {
        tw := w.(*TokenizingWorker)
        collector.Submit(Result{
            workerID:  id,
@@ -176,7 +176,7 @@ The example demonstrates true stateful worker usage in go-pkgz/pool:
 
 ```
 File Reader              Worker Pool              Collector               Results Merger
-(main goroutine)   →    (N workers)     →     (buffer channel)    →     (main goroutine)
+(own goroutine)    →    (N workers)     →     (buffer channel)    →     (main goroutine)
 reads lines             counts words           collects final           merges counts
 submits to pool         in own state          results from workers     prints statistics
 ```

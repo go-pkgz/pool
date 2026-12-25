@@ -48,7 +48,7 @@ func main() {
 func setupConfig() config {
 	// parse flags
 	workers := flag.Int("workers", 2, "number of workers")
-	retries := flag.Int("retries", 3, "number of retries")
+	retries := flag.Int("retries", 3, "maximum number of attempts for each task")
 	flag.Parse()
 
 	// setup structured logger
@@ -115,7 +115,7 @@ func makePool(cfg config) *pool.WorkerGroup[Task] {
 
 func makeWorker() pool.Worker[Task] {
 	return pool.WorkerFunc[Task](func(ctx context.Context, task Task) error {
-		// simulate some work with random failures
+		// simulate some work, tasks with "fail" in the payload fail
 		if strings.Contains(task.Payload, "fail") {
 			return fmt.Errorf("failed to process task %s", task.ID)
 		}

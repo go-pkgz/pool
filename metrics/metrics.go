@@ -56,7 +56,7 @@ type Stats struct {
 
 	// derived stats, calculated on GetStats
 	RatePerSec  float64       // items processed per second
-	AvgLatency  time.Duration // average processing time per item
+	AvgLatency  time.Duration // processing time of the busiest worker divided by the number of processed items
 	ErrorRate   float64       // portion of errors
 	DroppedRate float64       // portion of dropped items
 	Utilization float64       // portion of time spent processing vs waiting
@@ -202,7 +202,7 @@ func (m *Value) GetStats() Stats {
 		// for processing time we take max since workers run in parallel
 		result.ProcessingTime = max(result.ProcessingTime, m.workerStats[i].ProcessingTime)
 
-		// sum initialization and wrap times as they are sequential
+		// sum initialization and wrap times of all workers
 		result.InitTime += m.workerStats[i].InitTime
 		result.WrapTime += m.workerStats[i].WrapTime
 	}
@@ -266,7 +266,7 @@ func WithWorkerID(ctx context.Context, id int) context.Context {
 	return context.WithValue(ctx, widContextKey, id)
 }
 
-// Get metrics from context. If not found, creates new instance with same worker count as stored in context.
+// Get metrics from context. If not found, creates new instance with enough slots for the worker ID stored in context.
 func Get(ctx context.Context) *Value {
 	if v, ok := ctx.Value(metricsContextKey).(*Value); ok {
 		return v

@@ -5,7 +5,7 @@ Demonstrates `WithChunkFn` for consistent work distribution by key.
 ## What it demonstrates
 
 - Key-based routing with `WithChunkFn`
-- Same key always goes to the same worker (consistent hashing)
+- Same key always goes to the same worker (hash of the key)
 - Per-key aggregation without synchronization
 - Getting worker ID from context with `metrics.WorkerID(ctx)`
 
@@ -50,7 +50,7 @@ p := pool.New[Event](3, worker).WithChunkFn(func(e Event) string {
 })
 ```
 
-The chunk function extracts a key from each item. Items with the same key are routed to the same worker using consistent hashing (FNV-1a).
+The chunk function extracts a key from each item. Items with the same key are routed to the same worker by the FNV-1a hash of the key modulo the number of workers.
 
 ### Get worker ID in worker
 

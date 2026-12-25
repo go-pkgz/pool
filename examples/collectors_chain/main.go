@@ -50,7 +50,7 @@ func newCounterPool(ctx context.Context, workers int) *counterPool {
 	collector := pool.NewCollector[countData](ctx, workers) // collector to gather results, buffer size == workers
 	p := pool.New[stringData](workers, pool.WorkerFunc[stringData](func(_ context.Context, n stringData) error {
 		time.Sleep(time.Duration(rand.Intn(5)) * time.Millisecond) // simulate heavy work
-		count := strings.Count(inputStrings[n.idx], "a")           // use global var for logging only
+		count := strings.Count(inputStrings[n.idx], "a")           // data keeps the index only, the string is in the global var
 		if count > 2 {
 			// demonstrates filtering: only strings with >2 'a's passed to the next stage
 			collector.Submit(countData{idx: n.idx, count: count, ts: n.ts})
@@ -159,7 +159,7 @@ func ProcessStrings(ctx context.Context, inputs []string) ([]finalData, error) {
 	return results, nil
 }
 
-// store input array in a global for logging purposes only
+// store input array in a global, workers read the strings from it by index
 var inputStrings []string
 
 func main() {

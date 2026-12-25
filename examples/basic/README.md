@@ -63,4 +63,4 @@ fmt.Printf("processed %d items in %v\n", stats.Processed, stats.TotalTime)
 After understanding this basic example, explore:
 - [chunking](../chunking) - consistent work distribution by key
 - [tokenizer_stateful](../tokenizer_stateful) - workers with state
-- [middleware](../middleware) - adding retry, timeout, validation
+- [middleware](../middleware) - adding validation, retry, recovery, rate limiting

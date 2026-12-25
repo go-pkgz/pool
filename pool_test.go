@@ -853,8 +853,8 @@ func TestMiddleware_ExecutionOrder(t *testing.T) {
 	p.Submit("test")
 	require.NoError(t, p.Close(context.Background()))
 
-	// expect order similar to http middleware: last added = outermost wrapper
-	// first added (m1) is closest to worker, last added (m3) is outermost
+	// expect order similar to http middleware: first added = outermost wrapper
+	// first added (m1) is outermost, last added (m3) is closest to worker
 	expected := "m1_before->m2_before->m3_before->worker->m3_after->m2_after->m1_after->"
 	assert.Equal(t, expected, order.String(), "middleware execution order should match HTTP middleware pattern")
 }
@@ -1119,11 +1119,6 @@ func TestPool_Batch(t *testing.T) {
 	})
 
 	t.Run("batch context cancellation", func(t *testing.T) {
-		// when context is cancelled, the pool guarantees:
-		// 1. full batches are processed before shutdown
-		// 2. no new items will be accepted
-		// 3. partial batches may be discarded for clean shutdown
-		// 4. workers receive proper context cancellation error
 		var processed []string
 		var mu sync.Mutex
 		var errFound atomic.Bool
@@ -1179,7 +1174,7 @@ func TestPool_Batch(t *testing.T) {
 		p.Submit("fast1")
 		p.Submit("fast2")
 		time.Sleep(50 * time.Millisecond)
-		p.Submit("slow1") // should create new batch due to timing gap
+		p.Submit("slow1")
 		p.Submit("slow2")
 
 		require.NoError(t, p.Close(context.Background()))
@@ -2016,7 +2011,7 @@ func TestPool_CloseFlushDoesNotDeadlock(t *testing.T) {
 		p.Submit(i)
 	}
 
-	// close with timeout - should not deadlock trying to flush to dead worker
+	// close with timeout - flushes the batch, the worker fails on it and Close returns
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 

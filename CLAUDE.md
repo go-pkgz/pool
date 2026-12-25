@@ -89,7 +89,7 @@ if p.chunkFn != nil {
 
 **Batching mode (batchSize>0):**
 - Without `WithChunkFn`: Random accumulator slot selection via `rand.Intn(poolSize)`
-- With `WithChunkFn`: Consistent hashing using FNV-1a hash:
+- With `WithChunkFn`: Slot is the FNV-1a hash of the key modulo the pool size:
 ```go
 h := fnv.New32a()
 h.Write([]byte(p.chunkFn(v)))

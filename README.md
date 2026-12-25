@@ -178,7 +178,8 @@ The pool supports two ways to implement and manage workers:
    
    func (w *dbWorker) Do(ctx context.Context, v string) error {
        w.processed++
-       return w.conn.ExecContext(ctx, "INSERT INTO items (value) VALUES (?)", v)
+       _, err := w.conn.ExecContext(ctx, "INSERT INTO items (value) VALUES (?)", v)
+       return err
    }
    
    // create new instance for each goroutine
@@ -197,14 +198,14 @@ The pool supports two ways to implement and manage workers:
 Batching reduces channel communication overhead by processing multiple items at once:
 
 ```go
-// process items in batches of 10
-p := pool.New[string](2, worker).WithBatchSize(10)
-
 // worker receives items one by one
 worker := pool.WorkerFunc[string](func(ctx context.Context, v string) error {
     // v is one item from the batch
     return nil
 })
+
+// process items in batches of 10
+p := pool.New[string](2, worker).WithBatchSize(10)
 ```
 
 How batching works:
@@ -294,7 +295,7 @@ logging := func(next pool.Worker[string]) pool.Worker[string] {
 p.Use(logging)
 ```
 
-Multiple middleware execute in the same order as provided:
+Multiple middleware passed to one `Use` call execute in the same order as provided. Each further call wraps the result of the previous calls, so its middleware run first:
 ```go
 p.Use(logging, metrics, retry)  // order: logging -> metrics -> retry -> worker
 ```
@@ -367,6 +368,7 @@ worker := pool.WorkerFunc[Input](func(ctx context.Context, v Input) error {
 })
 
 p := pool.New[Input](2, worker)
+p.Go(ctx)
 
 // process results as they arrive
 go func() {
@@ -557,10 +559,10 @@ p := pool.New[string](2, worker).        // pool with 2 workers
 
 Available options:
 - `WithBatchSize(size int)` - enables batch processing, accumulating items before sending to workers (default: 10)
-- `WithWorkerChanSize(size int)` - sets buffer size for worker channels (default: 1)
+- `WithWorkerChanSize(size int)` - sets buffer size of each worker's channel with `WithChunkFn` (default: 1), or of the channel shared by all workers without it (default: pool size)
 - `WithChunkFn(fn func(T) string)` - controls work distribution by key (default: none, shared channel)
 - `WithContinueOnError()` - continues processing on errors (default: false)
-- `WithWorkerCompleteFn(fn func(ctx context.Context, id int, worker Worker[T]) error)` - called on worker completion (default: none)
+- `WithWorkerCompleteFn(fn func(ctx context.Context, id int, worker Worker[T]) error)` - called on worker completion, but not after an error or cancellation unless `WithContinueOnError` is set (default: none)
 - `WithPoolCompleteFn(fn func(ctx context.Context) error)` - called on pool completion, i.e., when all workers have completed (default: none)
 
 ## Collector
@@ -571,7 +573,7 @@ The Collector provides a bridge between asynchronous pool workers and synchronou
 
 1. **Asynchronous to Synchronous Bridge**: Workers submit results asynchronously, while consumers read them synchronously
 2. **Type Safety**: Uses Go generics to ensure type safety for any result type
-3. **Buffered Channel**: Internal buffered channel prevents worker blocking
+3. **Buffered Channel**: Internal buffered channel lets workers go on without waiting for the consumer until the buffer is full
 4. **Context Integration**: Respects context cancellation for graceful shutdown
 
 ### Architecture
@@ -599,8 +601,8 @@ p.Go(ctx)
 
 // submit work in background
 go func() {
-    defer p.Close(ctx)      // signal no more work
-    defer collector.Close() // signal no more results
+    defer collector.Close() // signal no more results, runs after the pool is closed
+    defer p.Close(ctx)      // signal no more work and wait for workers
     
     for _, item := range items {
         p.Submit(item)
@@ -664,6 +666,9 @@ parsePool := pool.New[RawData](5, parseWorker(parseCollector))
 // Stage 2: Transform data  
 transformCollector := pool.NewCollector[TransformedData](ctx, 10)
 transformPool := pool.New[ParsedData](5, transformWorker(transformCollector))
+
+parsePool.Go(ctx)
+transformPool.Go(ctx)
 
 // Connect stages
 go func() {
@@ -759,16 +764,15 @@ if err != nil {
 
 2. **Proper Cleanup Sequence**
    ```go
-   // 1. Close pool first (no more work)
-   p.Close(ctx)
+   go func() {
+       // 1. Close pool first (no more work), it waits for workers to finish
+       p.Close(ctx)
+
+       // 2. Close collector (no more results)
+       collector.Close()
+   }()
    
-   // 2. Wait for workers to finish
-   p.Wait(ctx)
-   
-   // 3. Close collector (no more results)
-   collector.Close()
-   
-   // 4. Process remaining results
+   // 3. Process results while workers finish, otherwise they block on a full buffer
    for result, err := range collector.Iter() {
        // ...
    }
@@ -805,7 +809,7 @@ if err != nil {
    
 ## Performance
 
-The pool package is designed for high performance and efficiency. Benchmarks show that it consistently outperforms both the standard `errgroup`-based approach and traditional goroutine patterns with shared channels.
+The pool package is designed for high performance and efficiency. Benchmarks show that it consistently outperforms the standard `errgroup`-based approach.
 
 ### Benchmark Results
 
@@ -824,7 +828,7 @@ Detailed benchmark comparison (lower is better):
 errgroup:                                     18.56ms/op
 pool (default):                               12.29ms/op
 pool (chan size=100):                         12.35ms/op
-pool (batch size=100):                        11.22ms/op
+pool (chan size=100, batch size=100):         11.22ms/op
 pool (with batching and chunking):            11.43ms/op
 ```
 
@@ -854,7 +858,7 @@ pool (with batching and chunking):            11.43ms/op
 
 - **Default Settings**: Out of the box, the pool is ~35% faster than errgroup
 - **Channel Buffering**: Increasing channel size can help with bursty workloads
-- **Batching**: Adding batching improves performance by another ~6%
+- **Batching**: Raising the channel and batch sizes from the defaults to 100 improves performance by another ~9%
 - **Chunking**: Optional chunking has minimal overhead when enabled
 
 ### When to Use What
