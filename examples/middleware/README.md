@@ -126,7 +126,7 @@ The implementation demonstrates several key concepts:
     "time": "2025-02-12T10:00:00Z",
     "level": "INFO",
     "msg": "pool finished",
-    "processed": 14,
+    "processed": 12,
     "errors": 2,
     "total_time": "3.2s",
     "duration": "2.1s"

@@ -88,9 +88,9 @@ func runPool(ctx context.Context, p *pool.WorkerGroup[Task], cfg config) error {
 		p.Submit(Task{ID: fmt.Sprintf("rate-%d", i), Priority: 3, Payload: "rate limited task"})
 	}
 
-	// close pool and wait for completion
+	// close pool and wait for completion, two of the tasks fail
 	if err := p.Close(ctx); err != nil {
-		return err
+		cfg.logger.Warn("some tasks failed", "error", err)
 	}
 
 	// print final metrics
@@ -110,7 +110,7 @@ func makePool(cfg config) *pool.WorkerGroup[Task] {
 		}),
 		middleware.RateLimiter[Task](5, 3), // rate limit: 5 tasks/second with burst of 3
 		makeStructuredLogger(cfg.logger),   // custom structured logging
-	)
+	).WithContinueOnError() // process other tasks after a failed one
 }
 
 func makeWorker() pool.Worker[Task] {
