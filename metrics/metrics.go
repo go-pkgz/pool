@@ -189,6 +189,7 @@ func (m *Value) IncDropped(wid int) {
 // Calling during active processing may return inconsistent values due to concurrent writes.
 func (m *Value) GetStats() Stats {
 	var result Stats
+	var workTime time.Duration // processing time of all workers together
 
 	// sum up stats from all workers
 	for i := range m.workerStats {
@@ -201,6 +202,7 @@ func (m *Value) GetStats() Stats {
 
 		// for processing time we take max since workers run in parallel
 		result.ProcessingTime = max(result.ProcessingTime, m.workerStats[i].ProcessingTime)
+		workTime += m.workerStats[i].ProcessingTime
 
 		// sum initialization and wrap times as they are sequential
 		result.InitTime += m.workerStats[i].InitTime
@@ -222,9 +224,8 @@ func (m *Value) GetStats() Stats {
 		result.ErrorRate = float64(result.Errors) / float64(totalAttempted)
 		result.DroppedRate = float64(result.Dropped) / float64(totalAttempted)
 	}
-	totalWorkTime := result.ProcessingTime + result.WaitTime
-	if totalWorkTime > 0 {
-		result.Utilization = float64(result.ProcessingTime) / float64(totalWorkTime)
+	if total := workTime + result.WaitTime; total > 0 {
+		result.Utilization = float64(workTime) / float64(total)
 	}
 
 	return result
