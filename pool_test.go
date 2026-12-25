@@ -2055,3 +2055,42 @@ func waitClosed(t *testing.T, ch <-chan struct{}, msg string) {
 		t.Fatal(msg)
 	}
 }
+
+func TestPool_SubmitAfterCancel(t *testing.T) {
+	for name, chunkFn := range map[string]func(int) string{"shared channel": nil, "worker channel": func(int) string { return "key" }} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			started, release := make(chan struct{}, 10), make(chan struct{})
+			p := New[int](1, WorkerFunc[int](func(context.Context, int) error {
+				started <- struct{}{}
+				<-release
+				return nil
+			})).WithBatchSize(0).WithChunkFn(chunkFn)
+			require.NoError(t, p.Go(ctx))
+			p.Submit(1)
+			<-started
+			p.Submit(2) // fills the channel
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				p.Submit(3)
+			}()
+			select {
+			case <-done:
+				t.Fatal("submitted to a full channel")
+			case <-time.After(10 * time.Millisecond):
+			}
+
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Submit still waits after the context is canceled")
+			}
+			close(release)
+			require.ErrorIs(t, p.Close(context.Background()), context.Canceled)
+		})
+	}
+}

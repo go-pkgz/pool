@@ -104,7 +104,10 @@ func ProcessStrings(ctx context.Context, input []string) ([]finalData, error) {
 	}()
 
 	results := make([]finalData, 0, 100) // preallocate for expected results
-	for v := range collector.Iter() {
+	for v, err := range collector.Iter() {
+		if err != nil {
+			return nil, fmt.Errorf("failed to collect results: %w", err)
+		}
 		results = append(results, v)
 	}
 

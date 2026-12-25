@@ -127,8 +127,9 @@ func main() {
 		}
 	}()
 
-	// wait for pool to finish and then close collector
-	if err := p.Wait(ctx); err != nil {
+	// wait for pool to finish and then close collector. not limited by the timeout, as a worker
+	// submitting to a closed collector panics
+	if err := p.Wait(context.WithoutCancel(ctx)); err != nil {
 		log.Printf("pool error: %v", err)
 	}
 	collector.Close()

@@ -19,23 +19,32 @@ func NewCollector[V any](ctx context.Context, size int) *Collector[V] {
 	}
 }
 
-// Submit sends a value to the collector
+// Submit sends a value to the collector. If the buffer is full, it blocks until the value is read or
+// the collector's context is canceled, in which case the value may be lost.
 func (c *Collector[V]) Submit(v V) {
-	c.ch <- v
+	select {
+	case c.ch <- v:
+	case <-c.ctx.Done():
+	}
 }
 
-// Close closes the collector
+// Close closes the collector. Has to be called after the last Submit, i.e. when all workers are done.
 func (c *Collector[V]) Close() {
 	close(c.ch)
 }
 
-// Iter returns an iterator over collector values
+// Iter returns an iterator over collector values. If the context is canceled, it ends with an error,
+// as some of the values may be lost.
 func (c *Collector[V]) Iter() iter.Seq2[V, error] {
 	return func(yield func(V, error) bool) {
 		for {
 			select {
 			case v, ok := <-c.ch:
 				if !ok {
+					if err := c.ctx.Err(); err != nil { // submitted items may be lost
+						var zero V
+						yield(zero, err)
+					}
 					return
 				}
 				if !yield(v, nil) {

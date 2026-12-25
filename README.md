@@ -370,21 +370,21 @@ worker := pool.WorkerFunc[Input](func(ctx context.Context, v Input) error {
 p := pool.New[Input](2, worker)
 p.Go(ctx)
 
-// process results as they arrive
+// submit work and cleanup in background
 go func() {
-    for v, err := range collector.Iter() {
-        if err != nil {
-            log.Printf("collection cancelled: %v", err)
-            return
-        }
-        // use v immediately
-    }
+    submitWork(p)
+    p.Close(context.WithoutCancel(ctx)) // workers submit to the collector until the last one is done
+    collector.Close()
 }()
 
-// submit work and cleanup
-submitWork(p)
-p.Close(ctx)
-collector.Close()
+// process results as they arrive
+for v, err := range collector.Iter() {
+    if err != nil {
+        log.Printf("collection cancelled: %v", err)
+        return
+    }
+    // use v immediately
+}
 ```
 
 See the [Collector section](#collector) for detailed documentation and advanced usage patterns.
@@ -602,7 +602,8 @@ p.Go(ctx)
 // submit work in background
 go func() {
     defer collector.Close() // signal no more results, runs after the pool is closed
-    defer p.Close(ctx)      // signal no more work and wait for workers
+    // signal no more work and wait for all workers, also if ctx is cancelled, as they submit to the collector
+    defer p.Close(context.WithoutCancel(ctx))
     
     for _, item := range items {
         p.Submit(item)
@@ -678,7 +679,9 @@ go func() {
         }
         transformPool.Submit(parsed)
     }
-    transformPool.Close(ctx)
+    if err := transformPool.Close(context.WithoutCancel(ctx)); err != nil {
+        log.Printf("transform failed: %v", err) // the collector knows about a cancellation only
+    }
     transformCollector.Close()
 }()
 ```
@@ -708,7 +711,8 @@ worker := pool.WorkerFunc[Item](func(ctx context.Context, item Item) error {
 // Buffer size affects how many results can be pending before workers block
 func NewCollector[V any](ctx context.Context, size int) *Collector[V]
 
-// Submit sends a result to the collector (blocks if buffer is full)
+// Submit sends a result to the collector. If the buffer is full, it blocks until there is room
+// or the context is cancelled, in which case the result may be lost
 func (c *Collector[V]) Submit(v V)
 
 // Close signals no more results will be submitted
@@ -765,14 +769,20 @@ if err != nil {
 2. **Proper Cleanup Sequence**
    ```go
    go func() {
-       // 1. Close pool first (no more work), it waits for workers to finish
-       p.Close(ctx)
+       // 1. Submit all items. In the background too, as Submit waits for room when workers are busy
+       for _, item := range items {
+           p.Submit(item)
+       }
 
-       // 2. Close collector (no more results)
+       // 2. Close pool (no more work). It has to wait for all workers, also if ctx is cancelled,
+       // because a worker submitting to a closed collector panics
+       p.Close(context.WithoutCancel(ctx))
+
+       // 3. Close collector (no more results)
        collector.Close()
    }()
    
-   // 3. Process results while workers finish, otherwise they block on a full buffer
+   // 4. Process results while workers finish, otherwise they block on a full buffer
    for result, err := range collector.Iter() {
        // ...
    }

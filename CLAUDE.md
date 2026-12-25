@@ -93,7 +93,7 @@ if p.chunkFn != nil {
 ```go
 h := fnv.New32a()
 h.Write([]byte(p.chunkFn(v)))
-id := int(h.Sum32()) % p.poolSize
+id := int(h.Sum32() % uint32(p.poolSize))
 ```
 
 ### Batching
@@ -153,8 +153,8 @@ type Collector[V any] struct {
 }
 ```
 
-- `Submit(v)` - blocks if buffer full
-- `Iter()` - returns `iter.Seq2[V, error]` (Go 1.23 range-over-func)
+- `Submit(v)` - blocks if buffer full, until there is room or the context is cancelled
+- `Iter()` - returns `iter.Seq2[V, error]` (Go 1.23 range-over-func), ends with the context error after a cancellation
 - `All()` - collects all into slice
 
 ### Error Handling

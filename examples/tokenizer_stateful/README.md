@@ -165,7 +165,10 @@ The example demonstrates true stateful worker usage in go-pkgz/pool:
 4. Final results merging:
    ```go
    totalCounts := make(map[string]int)
-   for result := range collector.Iter() {
+   for result, err := range collector.Iter() {
+       if err != nil {
+           return err
+       }
        for word, count := range result.counts {
            totalCounts[word] += count
        }

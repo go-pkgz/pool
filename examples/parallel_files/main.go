@@ -115,8 +115,9 @@ func main() {
 		log.Printf("error walking files: %v", err)
 	}
 
-	// close pool and collector, initiate all data sent and no more data expected
-	if err := p.Close(ctx); err != nil {
+	// close pool and collector, initiate all data sent and no more data expected.
+	// not limited by the timeout, as a worker submitting to a closed collector panics
+	if err := p.Close(context.WithoutCancel(ctx)); err != nil {
 		log.Printf("pool close error: %v", err)
 	}
 	collector.Close()
@@ -126,7 +127,11 @@ func main() {
 	var totalBytes int64
 
 	// iterate over collector results, merge words and count bytes
-	for worker := range collector.Iter() {
+	for worker, err := range collector.Iter() {
+		if err != nil {
+			log.Printf("result is not complete: %v", err)
+			break
+		}
 		for word, count := range worker.words {
 			totalWords[word] += count
 		}

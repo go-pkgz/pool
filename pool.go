@@ -206,7 +206,8 @@ func (p *WorkerGroup[T]) WithBatchSize(size int) *WorkerGroup[T] {
 	return p
 }
 
-// Submit adds an item to the pool for processing. May block if worker channels are full.
+// Submit adds an item to the pool for processing. May block if worker channels are full,
+// until there is room or the pool is stopped by an error or a canceled context. The item may be lost then.
 // Not thread-safe, intended for use by the main thread ot a single producer's thread.
 func (p *WorkerGroup[T]) Submit(v T) {
 	// check context early
@@ -218,23 +219,21 @@ func (p *WorkerGroup[T]) Submit(v T) {
 
 	if p.batchSize == 0 {
 		// direct submission mode
-		if p.chunkFn == nil {
-			p.sharedCh <- v
-			return
+		ch := p.sharedCh
+		if p.chunkFn != nil {
+			ch = p.workersCh[p.chunkID(v)]
 		}
-		h := fnv.New32a()
-		_, _ = h.Write([]byte(p.chunkFn(v)))
-		id := int(h.Sum32()) % p.poolSize
-		p.workersCh[id] <- v
+		select {
+		case ch <- v:
+		case <-p.ctx.Done(): // workers don't read the channel any more
+		}
 		return
 	}
 
 	// batching mode
 	var id int
 	if p.chunkFn != nil {
-		h := fnv.New32a()
-		_, _ = h.Write([]byte(p.chunkFn(v)))
-		id = int(h.Sum32()) % p.poolSize
+		id = p.chunkID(v)
 	} else {
 		id = rand.Intn(p.poolSize) //nolint:gosec // no need for secure random here
 	}
@@ -268,6 +267,13 @@ func (p *WorkerGroup[T]) Submit(v T) {
 		}
 		p.accumulators[id] = make([]T, 0, p.batchSize)
 	}
+}
+
+// chunkID returns ID of the worker for the item's key
+func (p *WorkerGroup[T]) chunkID(v T) int {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(p.chunkFn(v)))
+	return int(h.Sum32() % uint32(p.poolSize)) //nolint:gosec // no risk of overflow
 }
 
 // Send adds an item to the pool for processing.

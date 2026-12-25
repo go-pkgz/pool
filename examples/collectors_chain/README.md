@@ -70,10 +70,13 @@ The implementation demonstrates several key concepts:
 
    // pipe data between pools
    go func() {
-       for v := range counter.Iter() {
+       for v, err := range counter.Iter() {
+           if err != nil {
+               break
+           }
            multiplier.WorkerGroup.Submit(v)
        }
-       multiplier.WorkerGroup.Close(ctx)
+       multiplier.WorkerGroup.Close(context.WithoutCancel(ctx))
        multiplier.Collector.Close()
    }()
    ```

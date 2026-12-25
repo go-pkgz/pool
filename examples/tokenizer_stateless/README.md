@@ -7,7 +7,7 @@ This example demonstrates how to use WorkerFunc with [go-pkgz/pool](https://gith
 This example uses a stateless approach where:
 1. Workers are simple functions (WorkerFunc) without any state
 2. All workers share a common collector for results
-3. Word counting is done at the end in the main goroutine
+3. The main goroutine counts the words while the workers run
 
 This is simpler than the stateful approach when:
 - Workers don't need to maintain state
@@ -65,7 +65,10 @@ p := pool.New[string](workers, worker).
 3. Result collection:
 ```go
 wordCounts := make(map[string]int)
-for word := range collector.Iter() {
+for word, err := range collector.Iter() {
+    if err != nil {
+        return err
+    }
     wordCounts[word]++
 }
 ```
