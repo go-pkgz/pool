@@ -2249,6 +2249,70 @@ func TestPool_WorkerCompleteFnErrorWithExistingError(t *testing.T) {
 	assert.True(t, completeCalled.Load(), "worker complete function should be called")
 }
 
+func TestPool_WorkerCompleteFnAfterStop(t *testing.T) {
+	workerErr := errors.New("worker error")
+
+	t.Run("another worker failed", func(t *testing.T) {
+		for range 100 { // the select of the other worker picks between a canceled context and closed channels
+			var completed, poolCompleted atomic.Int32
+			taken := make(chan struct{})
+			var p *WorkerGroup[string]
+			p = New[string](2, WorkerFunc[string](func(ctx context.Context, v string) error {
+				if v == "fail" {
+					<-taken
+					<-p.sharedCh // empty now, so it returns when Close closes the channels
+					<-p.sharedBatchCh
+					return workerErr
+				}
+				close(taken)
+				<-ctx.Done()
+				return nil
+			})).WithBatchSize(0).WithWorkerCompleteFn(func(context.Context, int, Worker[string]) error {
+				completed.Add(1)
+				return nil
+			}).WithPoolCompleteFn(func(context.Context) error {
+				poolCompleted.Add(1)
+				return nil
+			})
+			require.NoError(t, p.Go(t.Context()))
+			p.Submit("fail")
+			p.Submit("wait")
+			require.ErrorIs(t, p.Close(t.Context()), workerErr)
+			require.Zero(t, completed.Load(), "called after an error")
+			require.Equal(t, int32(1), poolCompleted.Load(), "the pool callback runs once in any case")
+		}
+	})
+
+	t.Run("caller canceled", func(t *testing.T) {
+		worker := WorkerFunc[string](func(context.Context, string) error { return nil })
+		for _, continueOnError := range []bool{false, true} {
+			called := false
+			p := New[string](1, worker).WithWorkerCompleteFn(func(context.Context, int, Worker[string]) error {
+				called = true
+				return nil
+			})
+			if continueOnError {
+				p.WithContinueOnError()
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			require.NoError(t, p.Go(ctx))
+			require.NoError(t, p.Close(t.Context()))
+			require.True(t, called)
+
+			// canceled between the check of the caller's context and the callback
+			called = false
+			cancel()
+			err := p.finishWorker(p.ctx, 0, worker, nil, 0)
+			assert.Equal(t, continueOnError, called)
+			if continueOnError {
+				require.NoError(t, err)
+				continue
+			}
+			require.ErrorIs(t, err, context.Canceled, "the skipped callback has to be reported")
+		}
+	})
+}
+
 // waitClosed fails the test if ch is not closed within a second
 func waitClosed(t *testing.T, ch <-chan struct{}, msg string) {
 	t.Helper()

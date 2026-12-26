@@ -375,7 +375,13 @@ func (p *WorkerGroup[T]) workerProc(wCtx context.Context, r workerRequest[T]) fu
 // finishWorker handles worker completion logic
 func (p *WorkerGroup[T]) finishWorker(ctx context.Context, id int, worker Worker[T], lastErr error, totalErrs int) error {
 	// worker completion should be called only if we are continuing on error or no error
-	if p.workerCompleteFn != nil && (lastErr == nil || p.continueOnError) {
+	complete := p.workerCompleteFn != nil && (lastErr == nil || p.continueOnError)
+	if complete && !p.continueOnError && ctx.Err() != nil {
+		// closed channels can win the select over cancellation. a failed worker returns its own error, but a
+		// callback skipped after the caller canceled has to be reported
+		complete, lastErr = false, p.callerCtx.Err()
+	}
+	if complete {
 		wrapFinTmr := p.metrics.StartTimer(id, metrics.TimerWrap)
 		if e := p.workerCompleteFn(ctx, id, worker); e != nil {
 			e = fmt.Errorf("complete worker func for %d failed: %w", id, e)
