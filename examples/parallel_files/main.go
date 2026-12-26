@@ -5,6 +5,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"flag"
 	"fmt"
@@ -12,9 +13,11 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/go-pkgz/pool"
 	"github.com/go-pkgz/pool/metrics"
@@ -96,6 +99,7 @@ func main() {
 		defer file.Close()
 
 		buffer := make([]byte, 32*1024)
+		var tail []byte // start of a word that may continue in the next read
 		for {
 			n, err := file.Read(buffer)
 			if err == io.EOF {
@@ -105,9 +109,16 @@ func main() {
 				return fmt.Errorf("error reading %s: %w", path, err)
 			}
 
-			data := make([]byte, n)
-			copy(data, buffer[:n])
-			p.Submit(chunk{data: data}) // submit chunk to pool
+			data := slices.Concat(tail, buffer[:n])
+			end := bytes.LastIndexFunc(data, unicode.IsSpace)
+			if end <= 0 {
+				end = len(data) // no place to cut, a longer tail could exceed the 64KB token limit of bufio.Scanner
+			}
+			p.Submit(chunk{data: data[:end]})
+			tail = data[end:]
+		}
+		if len(tail) > 0 {
+			p.Submit(chunk{data: tail})
 		}
 		return nil
 	})

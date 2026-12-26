@@ -6,6 +6,7 @@ This example demonstrates how to use parallel processing with [go-pkgz/pool](htt
 
 1. File chunking:
     - Files read in 32KB chunks for memory efficiency
+    - Chunks end between words, an unfinished word goes to the next chunk. About 32KB of text without a space may still be split
     - Each chunk processed independently
     - Allows parallel processing of large files
 
@@ -57,13 +58,21 @@ The key components are:
 1. Chunk-based file reading:
    ```go
    buffer := make([]byte, 32*1024)
+   var tail []byte // start of a word that may continue in the next read
    for {
        n, err := file.Read(buffer)
        if err == io.EOF {
            break
        }
-       p.Submit(chunk{data: data})
+       data := slices.Concat(tail, buffer[:n])
+       end := bytes.LastIndexFunc(data, unicode.IsSpace)
+       if end <= 0 {
+           end = len(data) // no place to cut
+       }
+       p.Submit(chunk{data: data[:end]})
+       tail = data[end:]
    }
+   p.Submit(chunk{data: tail})
    ```
 
 2. Stateful worker processing:
