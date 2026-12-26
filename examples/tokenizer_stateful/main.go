@@ -66,6 +66,7 @@ func main() {
 		file      = flag.String("file", "", "input file to process")
 	)
 	flag.Parse()
+	*workers = max(*workers, 1) // the pool has at least one worker, and the collector needs a place for its result
 
 	if *file == "" {
 		log.Fatal("file parameter is required")
