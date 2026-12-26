@@ -112,6 +112,8 @@ func newGroup[T any](size int) *WorkerGroup[T] {
 	return p
 }
 
+// initChannels makes the shared channels with sharedSize and each worker's channels with workerChanSize,
+// which has to be set before the call. the default sizes differ
 func (p *WorkerGroup[T]) initChannels(sharedSize int) {
 	p.sharedCh = make(chan T, sharedSize)
 	p.sharedBatchCh = make(chan []T, sharedSize)
