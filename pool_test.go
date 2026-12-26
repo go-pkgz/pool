@@ -452,6 +452,151 @@ func TestPool_Metrics(t *testing.T) {
 	})
 }
 
+func TestPool_ContinueOnErrorOtherWorkers(t *testing.T) {
+	// item "a" goes to worker 0 and fails, items "b" go to worker 1
+	errFailed := errors.New("failed")
+	newPool := func(do func(ctx context.Context) error) *WorkerGroup[string] {
+		return New[string](2, WorkerFunc[string](func(ctx context.Context, v string) error {
+			if v == "a" {
+				return errFailed
+			}
+			return do(ctx)
+		})).WithChunkFn(func(v string) string { return v }).WithBatchSize(1).WithWorkerChanSize(10).WithContinueOnError()
+	}
+	const items = 10
+	var processed atomic.Int32
+	process := func(ctx context.Context) error {
+		time.Sleep(time.Millisecond)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		processed.Add(1)
+		return nil
+	}
+
+	t.Run("process all items after a failed one", func(t *testing.T) {
+		processed.Store(0)
+		p := newPool(process)
+		require.NoError(t, p.Go(context.Background()))
+		p.Submit("a")
+		for range items {
+			p.Submit("b")
+		}
+		require.EqualError(t, p.Close(context.Background()), "total errors: 1, last error: worker 0 failed: failed")
+		assert.Equal(t, int32(items), processed.Load())
+	})
+
+	t.Run("process all items after a failed completion", func(t *testing.T) {
+		processed.Store(0)
+		p := newPool(process).WithWorkerCompleteFn(func(_ context.Context, id int, _ Worker[string]) error {
+			if id == 0 {
+				return errFailed
+			}
+			return nil
+		})
+		require.NoError(t, p.Go(context.Background()))
+		for range items {
+			p.Submit("b")
+		}
+		err := p.Close(context.Background())
+		require.EqualError(t, err, "total errors: 0, last error: complete worker func for 0 failed: failed")
+		assert.Equal(t, int32(items), processed.Load())
+	})
+
+	t.Run("the error of a completion stays with the one of an item", func(t *testing.T) {
+		completed := make(chan struct{})
+		errItem := errors.New("item failed")
+		p := newPool(func(context.Context) error {
+			<-completed
+			return errItem
+		}).WithWorkerCompleteFn(func(_ context.Context, id int, _ Worker[string]) error {
+			if id == 0 {
+				defer close(completed)
+				return errFailed
+			}
+			return nil
+		})
+		require.NoError(t, p.Go(context.Background()))
+		p.Submit("b")
+		require.EqualError(t, p.Close(context.Background()),
+			"total errors: 1, last error: worker 1 failed: item failed\ncomplete worker func for 0 failed: failed")
+	})
+
+	t.Run("the last failed item is reported, not the last worker", func(t *testing.T) {
+		processing, failed := make(chan struct{}), make(chan struct{})
+		p := New[string](2, WorkerFunc[string](func(_ context.Context, v string) error {
+			switch v {
+			case "a": // worker 0, fails first and is done last
+				return errFailed
+			case "c": // worker 0
+				close(processing)
+				<-failed
+				return nil
+			default: // worker 1
+				<-processing
+				defer close(failed)
+				return errors.New("failed last")
+			}
+		})).WithChunkFn(func(v string) string {
+			return map[string]string{"a": "a", "b": "b", "c": "a"}[v]
+		}).WithBatchSize(1).WithWorkerChanSize(10).WithContinueOnError()
+		require.NoError(t, p.Go(context.Background()))
+		p.Submit("a")
+		p.Submit("c")
+		p.Submit("b")
+		require.EqualError(t, p.Close(context.Background()), "total errors: 2, last error: worker 1 failed: failed last")
+	})
+
+	t.Run("errors of all workers are counted", func(t *testing.T) {
+		p := newPool(func(context.Context) error { return errFailed })
+		require.NoError(t, p.Go(context.Background()))
+		for range items {
+			p.Submit("a")
+			p.Submit("b")
+		}
+		err := p.Close(context.Background())
+		require.ErrorIs(t, err, errFailed)
+		assert.Contains(t, err.Error(), "total errors: 20, last error: worker ")
+		assert.NotContains(t, err.Error(), "\n", "only the last error")
+	})
+
+	t.Run("cancellation and failed item are both reported", func(t *testing.T) {
+		for _, first := range []int{0, 1} { // the worker that is done first
+			ctx, cancel := context.WithCancel(context.Background())
+			done := []chan struct{}{make(chan struct{}), make(chan struct{})}
+			var cancelOnce sync.Once
+			p := newPool(func(ctx context.Context) error {
+				<-ctx.Done()
+				return nil
+			}).WithWorkerCompleteFn(func(_ context.Context, id int, _ Worker[string]) error {
+				if id == 0 {
+					cancelOnce.Do(cancel) // worker 0 has seen no cancellation, worker 1 gets it
+				}
+				if id != first {
+					<-done[first]
+				}
+				close(done[id])
+				return nil
+			})
+			require.NoError(t, p.Go(ctx))
+			p.Submit("a")
+			p.Submit("b")
+			err := p.Close(context.Background())
+			require.EqualError(t, err, "total errors: 1, last error: worker 0 failed: failed\ncontext canceled")
+			require.ErrorIs(t, err, errFailed)
+			require.ErrorIs(t, err, context.Canceled)
+		}
+	})
+
+	t.Run("cancellation is reported once", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		p := New[string](5, WorkerFunc[string](func(context.Context, string) error { return nil })).WithContinueOnError()
+		require.NoError(t, p.Go(ctx))
+		cancel()
+		require.EqualError(t, p.Close(context.Background()), "total errors: 0, last error: context canceled")
+	})
+}
+
 func TestPool_MetricsString(t *testing.T) {
 	worker := WorkerFunc[int](func(_ context.Context, _ int) error {
 		time.Sleep(time.Millisecond)
