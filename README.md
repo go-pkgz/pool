@@ -373,7 +373,10 @@ p.Go(ctx)
 // submit work and cleanup in background
 go func() {
     submitWork(p)
-    p.Close(context.WithoutCancel(ctx)) // workers submit to the collector until the last one is done
+    // workers submit to the collector until the last one is done
+    if err := p.Close(context.WithoutCancel(ctx)); err != nil {
+        log.Printf("pool failed: %v", err) // the collector knows about a cancellation only
+    }
     collector.Close()
 }()
 
@@ -601,13 +604,15 @@ p.Go(ctx)
 
 // submit work in background
 go func() {
-    defer collector.Close() // signal no more results, runs after the pool is closed
-    // signal no more work and wait for all workers, also if ctx is cancelled, as they submit to the collector
-    defer p.Close(context.WithoutCancel(ctx))
-    
     for _, item := range items {
         p.Submit(item)
     }
+
+    // signal no more work and wait for all workers, also if ctx is cancelled, as they submit to the collector
+    if err := p.Close(context.WithoutCancel(ctx)); err != nil {
+        log.Printf("pool failed: %v", err) // the collector knows about a cancellation only
+    }
+    collector.Close() // signal no more results
 }()
 
 // consume results
@@ -775,8 +780,11 @@ if err != nil {
        }
 
        // 2. Close pool (no more work). It has to wait for all workers, also if ctx is cancelled,
-       // because a worker submitting to a closed collector panics
-       p.Close(context.WithoutCancel(ctx))
+       // because a worker submitting to a closed collector panics. Check the error, a failed worker
+       // stops the pool, but the collector knows about a cancellation only
+       if err := p.Close(context.WithoutCancel(ctx)); err != nil {
+           log.Printf("pool failed: %v", err)
+       }
 
        // 3. Close collector (no more results)
        collector.Close()
