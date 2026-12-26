@@ -69,15 +69,7 @@ WorkerGroup maintains two sets of channels:
 - `workersCh []chan T` - dedicated channel per worker
 - `workerBatchCh []chan []T` - batch channel per worker
 
-Channel selection in `Go()`:
-```go
-workerCh := p.sharedCh
-batchCh := p.sharedBatchCh
-if p.chunkFn != nil {
-    workerCh = p.workersCh[i]
-    batchCh = p.workerBatchCh[i]
-}
-```
+`Submit`, `Go` and `flushAccumulators` use `p.channels(id)` to select the same pair of channels.
 
 **Important**: `WithWorkerChanSize()` recreates ALL channels (both shared and per-worker).
 
@@ -127,14 +119,7 @@ Timer types: `TimerProc`, `TimerWait`, `TimerInit`, `TimerWrap`
 
 ### Middleware Pattern
 
-Middleware applied in reverse order (first = outermost):
-```go
-// For stateless: wraps p.worker directly
-// For stateful: wraps the maker function
-for i := len(middlewares) - 1; i >= 0; i-- {
-    wrapped = middlewares[i](wrapped)
-}
-```
+`Use` wraps the shared worker immediately or each stateful worker when its maker runs. The first middleware in a call is outermost. Later calls wrap earlier ones.
 
 Built-in middleware in `middleware/`:
 - `Retry(attempts, baseDelay)` - exponential backoff with jitter
