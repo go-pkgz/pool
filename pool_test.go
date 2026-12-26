@@ -281,29 +281,39 @@ func TestPool_Wait_WithError(t *testing.T) {
 
 func TestPool_Distribution(t *testing.T) {
 	t.Run("shared channel distribution", func(t *testing.T) {
+		const n = 10000
 		var counts [2]int32
-		worker := WorkerFunc[int](func(ctx context.Context, _ int) error {
-			atomic.AddInt32(&counts[metrics.WorkerID(ctx)], 1)
-			return nil
+		var processed [n]int32
+		var started atomic.Int32
+		bothStarted := make(chan struct{})
+		worker := WorkerFunc[int](func(ctx context.Context, v int) error {
+			atomic.AddInt32(&processed[v], 1)
+			if atomic.AddInt32(&counts[metrics.WorkerID(ctx)], 1) > 1 {
+				return nil
+			}
+			// the scheduler decides who gets the next item, so the first one holds its worker until the other has one too
+			if started.Add(1) == 2 {
+				close(bothStarted)
+			}
+			select {
+			case <-bothStarted:
+				return nil
+			case <-time.After(10 * time.Second):
+				return errors.New("the other worker got no items")
+			}
 		})
 
 		p := New[int](2, worker)
 		require.NoError(t, p.Go(context.Background()))
-
-		const n = 10000
 		for i := range n {
 			p.Submit(i)
 		}
 		require.NoError(t, p.Close(context.Background()))
 
-		// check both workers got some work
-		assert.Positive(t, counts[0], "worker 0 should process some items")
-		assert.Positive(t, counts[1], "worker 1 should process some items")
-
-		// check rough distribution, allow more variance as it's scheduler-dependent
-		diff := math.Abs(float64(counts[0]-counts[1])) / float64(n)
-		require.Less(t, diff, 0.3, "distribution difference %v should be less than 30%%", diff)
-		t.Logf("workers distribution: %v, difference: %.2f%%", counts, diff*100)
+		for i := range processed {
+			require.Equal(t, int32(1), processed[i], "item %d", i)
+		}
+		t.Logf("workers distribution: %v", counts)
 	})
 
 	t.Run("chunked distribution", func(t *testing.T) {

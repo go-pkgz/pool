@@ -60,6 +60,7 @@ func main() {
 		topWords = flag.Int("top", 10, "number of top words to show")
 	)
 	flag.Parse()
+	*workers = max(*workers, 1) // the pool has at least one worker, and the collector needs a place for its result
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
