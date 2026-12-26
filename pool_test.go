@@ -775,6 +775,41 @@ func TestPool_WaitTimeAccuracy(t *testing.T) {
 		assert.Greater(t, stats.WaitTime, minExpectedWait,
 			"wait time (%v) should be greater than %v", stats.WaitTime, minExpectedWait)
 	})
+
+	startIdle := func(ctx context.Context, t *testing.T) *WorkerGroup[int] {
+		t.Helper()
+		var started sync.WaitGroup
+		started.Add(2)
+		p := NewStateful[int](2, func() Worker[int] {
+			started.Done()
+			return WorkerFunc[int](func(context.Context, int) error { return nil })
+		}).WithBatchSize(0)
+		require.NoError(t, p.Go(ctx))
+		started.Wait()
+		return p
+	}
+
+	t.Run("counts idle time before close", func(t *testing.T) {
+		p := startIdle(context.Background(), t)
+		p.Submit(1)
+		time.Sleep(100 * time.Millisecond)
+		require.NoError(t, p.Close(context.Background()))
+
+		stats := p.Metrics().GetStats()
+		assert.Equal(t, 1, stats.Processed)
+		assert.Greater(t, stats.WaitTime, 150*time.Millisecond, "one worker after its item, the other one all the time")
+	})
+
+	t.Run("counts idle time before cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		p := startIdle(ctx, t)
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+		require.ErrorIs(t, p.Wait(context.Background()), context.Canceled)
+		assert.Greater(t, p.Metrics().GetStats().WaitTime, 150*time.Millisecond, "both workers all the time")
+	})
 }
 
 func TestPool_InitializationTime(t *testing.T) {

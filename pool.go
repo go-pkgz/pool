@@ -407,6 +407,8 @@ func (p *WorkerGroup[T]) workerProc(wCtx context.Context, r workerRequest[T]) fu
 		// main processing loop
 		for {
 			if normalClosed && batchClosed {
+				r.m.AddWaitTime(r.id, time.Since(lastActivity)) // no item follows to record this wait
+
 				// select may pick the closed channels over a ready wCtx.Done(), so caller's
 				// cancellation has to be reported here as well, otherwise an aborted run looks
 				// successful. checked on callerCtx, as wCtx is also cancelled by a failing worker
@@ -415,6 +417,7 @@ func (p *WorkerGroup[T]) workerProc(wCtx context.Context, r workerRequest[T]) fu
 
 			select {
 			case <-wCtx.Done():
+				r.m.AddWaitTime(r.id, time.Since(lastActivity))
 				return p.finishWorker(wCtx, r.id, worker, wCtx.Err(), totalErrs)
 
 			case v, ok := <-r.inCh:

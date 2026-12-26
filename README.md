@@ -437,7 +437,7 @@ The `GetStats()` method returns a comprehensive `Stats` structure with the follo
 
 **Timing Metrics:**
 - `ProcessingTime` - cumulative time spent processing items (max across workers)
-- `WaitTime` - cumulative time workers spent waiting for items
+- `WaitTime` - cumulative time all workers spent waiting for items, including each worker's final wait before it exits
 - `InitTime` - total time spent initializing workers
 - `WrapTime` - total time spent in wrap-up phase
 - `TotalTime` - total elapsed time since pool started
