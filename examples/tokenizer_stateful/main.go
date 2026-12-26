@@ -86,7 +86,7 @@ func main() {
 		}
 	}).WithBatchSize(*batchSize).
 		WithContinueOnError().
-		WithWorkerCompleteFn(func(ctx context.Context, id int, w pool.Worker[string]) error {
+		WithWorkerCompleteFn(func(_ context.Context, id int, w pool.Worker[string]) error {
 			// type assert to get our concrete worker type
 			tw, ok := w.(*TokenizingWorker)
 			if !ok {

@@ -90,8 +90,8 @@ squares: [processed:1100, rate:1751.6/s, avg_latency:1ms, proc:576ms, wait:520ms
 ## Usage
 
 ```go
-inputStrings = []string{"alabama", "california", "canada", "australia"} // workers log the strings from this global
-res, err := ProcessStrings(context.Background(), inputStrings)
+input := []string{"alabama", "california", "canada", "australia"}
+res, err := ProcessStrings(context.Background(), input)
 ```
 
 ## Important Notes

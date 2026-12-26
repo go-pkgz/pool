@@ -5,8 +5,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -40,6 +42,8 @@ type finalData struct {
 }
 
 func ProcessStrings(ctx context.Context, input []string) ([]finalData, error) {
+	input = slices.Clone(input) // workers may still read it after a cancellation made this function return
+
 	// declare pools and counters for debugging
 	var pCounter *pool.WorkerGroup[stringData]
 	var pMulti *pool.WorkerGroup[countData]
@@ -58,7 +62,7 @@ func ProcessStrings(ctx context.Context, input []string) ([]finalData, error) {
 			// and Submit is not thread-safe. Send does the same, just in thread-safe way
 			pMulti.Send(countData{idx: d.idx, count: count, ts: d.ts})
 		}
-		fmt.Printf("counted 'a' in %q -> %d, duration: %v\n", inputStrings[d.idx], count, time.Since(d.ts))
+		fmt.Printf("counted 'a' in %q -> %d, duration: %v\n", input[d.idx], count, time.Since(d.ts))
 		return nil
 	})).WithBatchSize(3).WithPoolCompleteFn(func(ctx context.Context) error {
 		return pMulti.Close(ctx)
@@ -69,7 +73,7 @@ func ProcessStrings(ctx context.Context, input []string) ([]finalData, error) {
 		time.Sleep(time.Duration(rand.Intn(10)) * time.Millisecond)
 		val := d.count * 10
 		fmt.Printf("multiplied: %d -> %d (src: %q, processing time: %v)\n",
-			d.count, val, inputStrings[d.idx], time.Since(d.ts))
+			d.count, val, input[d.idx], time.Since(d.ts))
 		pSquares.Send(multipliedData{idx: d.idx, value: val, ts: d.ts})
 		return nil
 	})).WithBatchSize(3).WithPoolCompleteFn(func(ctx context.Context) error {
@@ -80,19 +84,20 @@ func ProcessStrings(ctx context.Context, input []string) ([]finalData, error) {
 		squared.Add(1)
 		val := d.value * d.value
 		fmt.Printf("squared: %d -> %d (src: %q, processing time: %v)\n",
-			d.value, val, inputStrings[d.idx], time.Since(d.ts))
+			d.value, val, input[d.idx], time.Since(d.ts))
 		time.Sleep(time.Duration(rand.Intn(10)) * time.Millisecond)
 		collector.Submit(finalData{idx: d.idx, result: val})
 		return nil
-	})).WithBatchSize(3).WithPoolCompleteFn(func(ctx context.Context) error {
+	})).WithBatchSize(3).WithPoolCompleteFn(func(context.Context) error {
 		collector.Close()
 		return nil
 	})
 
-	pCounter.Go(ctx)
-	pMulti.Go(ctx)
-	pSquares.Go(ctx)
+	if err := errors.Join(pCounter.Go(ctx), pMulti.Go(ctx), pSquares.Go(ctx)); err != nil {
+		return nil, fmt.Errorf("failed to start pools: %w", err)
+	}
 
+	closeErr := make(chan error, 1) // buffered to not block after an early return
 	go func() {
 		for i := range input {
 			for range 100 {
@@ -100,7 +105,7 @@ func ProcessStrings(ctx context.Context, input []string) ([]finalData, error) {
 				time.Sleep(time.Duration(rand.Intn(1)) * time.Millisecond)
 			}
 		}
-		pCounter.Close(ctx)
+		closeErr <- pCounter.Close(ctx) // the completion callbacks close the other pools and pass their errors up
 	}()
 
 	results := make([]finalData, 0, 100) // preallocate for expected results
@@ -109,6 +114,10 @@ func ProcessStrings(ctx context.Context, input []string) ([]finalData, error) {
 			return nil, fmt.Errorf("failed to collect results: %w", err)
 		}
 		results = append(results, v)
+	}
+	// the iterator reports a cancellation only, a failed worker is reported by Close
+	if err := <-closeErr; err != nil {
+		return nil, fmt.Errorf("failed to process: %w", err)
 	}
 
 	// print debug statistics
@@ -124,11 +133,8 @@ func ProcessStrings(ctx context.Context, input []string) ([]finalData, error) {
 	return results, nil
 }
 
-// store input array in a global for logging purposes only
-var inputStrings []string
-
 func main() {
-	inputStrings = []string{
+	input := []string{
 		"banana",
 		"alabama",
 		"california",
@@ -145,13 +151,13 @@ func main() {
 		"baccarat",
 	}
 
-	res, err := ProcessStrings(context.Background(), inputStrings)
+	res, err := ProcessStrings(context.Background(), input)
 	if err != nil {
 		panic(err)
 	}
 	fmt.Printf("\nFinal results:\n")
 	for i, v := range res {
-		fmt.Printf(" %d src: %q, squared a-count: %d\n", i, inputStrings[v.idx], v.result)
+		fmt.Printf(" %d src: %q, squared a-count: %d\n", i, input[v.idx], v.result)
 	}
 	fmt.Printf("Total: %d\n", len(res))
 }
