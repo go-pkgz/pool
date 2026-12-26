@@ -79,7 +79,7 @@ The implementation demonstrates several key concepts:
        middleware.Recovery[Task](handler), // recover from panics
        middleware.RateLimiter[Task](5, 3), // rate limit to 5/sec
        customLogger,                       // log each attempt
-   )
+   ).WithContinueOnError()                 // process other tasks after a failed one
    ```
 
 3. Task processing:
