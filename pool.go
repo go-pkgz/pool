@@ -45,9 +45,8 @@ type WorkerGroup[T any] struct {
 	ctx       context.Context // errgroup context, cancelled by a failing worker as well as by the caller
 	callerCtx context.Context // context passed to Go, cancelled only by the caller
 
-	// completeErr holds what poolCompleteFn returned. kept apart from the errgroup, which retains
-	// the first worker error only and would drop a completion failure reported after it.
-	// written by the last worker to finish, read once eg.Wait has returned
+	// completeErr keeps the pool completion error because the errgroup retains only the first error.
+	// written by the last worker to finish, read after eg.Wait
 	completeErr error
 
 	// errors of the workers if the pool continues on error. not returned to the errgroup, which would
@@ -86,61 +85,40 @@ type Send[T any] func(val T) error
 // New creates a worker pool with a shared worker instance.
 // All goroutines share the same worker, suitable for stateless processing.
 func New[T any](size int, worker Worker[T]) *WorkerGroup[T] {
-	if size < 1 {
-		size = 1
-	}
-
-	res := &WorkerGroup[T]{
-		poolSize:       size,
-		worker:         worker,
-		workerChanSize: 1,
-		batchSize:      10, // default batch size
-
-		// initialize channels
-		workersCh:     make([]chan T, size),
-		sharedCh:      make(chan T, size),
-		workerBatchCh: make([]chan []T, size),
-		sharedBatchCh: make(chan []T, size),
-		accumulators:  make([][]T, size),
-	}
-
-	// initialize worker's channels
-	for i := range size {
-		res.workersCh[i] = make(chan T, res.workerChanSize)
-		res.workerBatchCh[i] = make(chan []T, res.workerChanSize)
-	}
-
-	return res
+	p := newGroup[T](size)
+	p.worker = worker
+	return p
 }
 
 // NewStateful creates a worker pool where each goroutine gets its own worker instance.
 // Suitable for operations requiring state (e.g., database connections).
 func NewStateful[T any](size int, maker func() Worker[T]) *WorkerGroup[T] {
-	if size < 1 {
-		size = 1
-	}
+	p := newGroup[T](size)
+	p.workerMaker = maker
+	return p
+}
 
-	res := &WorkerGroup[T]{
+func newGroup[T any](size int) *WorkerGroup[T] {
+	size = max(size, 1)
+	p := &WorkerGroup[T]{
 		poolSize:       size,
-		workerMaker:    maker,
 		workerChanSize: 1,
-		batchSize:      10, // default batch size
-
-		// initialize channels
-		workersCh:     make([]chan T, size),
-		sharedCh:      make(chan T, size),
-		workerBatchCh: make([]chan []T, size),
-		sharedBatchCh: make(chan []T, size),
-		accumulators:  make([][]T, size),
+		batchSize:      10,
+		workersCh:      make([]chan T, size),
+		workerBatchCh:  make([]chan []T, size),
+		accumulators:   make([][]T, size),
 	}
+	p.initChannels(size)
+	return p
+}
 
-	// initialize worker's channels
-	for i := range size {
-		res.workersCh[i] = make(chan T, res.workerChanSize)
-		res.workerBatchCh[i] = make(chan []T, res.workerChanSize)
+func (p *WorkerGroup[T]) initChannels(sharedSize int) {
+	p.sharedCh = make(chan T, sharedSize)
+	p.sharedBatchCh = make(chan []T, sharedSize)
+	for i := range p.poolSize {
+		p.workersCh[i] = make(chan T, p.workerChanSize)
+		p.workerBatchCh[i] = make(chan []T, p.workerChanSize)
 	}
-
-	return res
 }
 
 // WithWorkerChanSize sets channel buffer size: of each worker's channel with WithChunkFn,
@@ -149,17 +127,7 @@ func NewStateful[T any](size int, maker func() Worker[T]) *WorkerGroup[T] {
 // Default: 1 for a worker's channel, pool size for the shared channel
 func (p *WorkerGroup[T]) WithWorkerChanSize(size int) *WorkerGroup[T] {
 	p.workerChanSize = max(size, 1)
-
-	// recreate per-worker channels with new size
-	for i := range p.poolSize {
-		p.workersCh[i] = make(chan T, p.workerChanSize)
-		p.workerBatchCh[i] = make(chan []T, p.workerChanSize)
-	}
-
-	// recreate shared channels with new size
-	p.sharedCh = make(chan T, p.workerChanSize)
-	p.sharedBatchCh = make(chan []T, p.workerChanSize)
-
+	p.initChannels(p.workerChanSize)
 	return p
 }
 
@@ -224,56 +192,44 @@ func (p *WorkerGroup[T]) Submit(v T) {
 	default:
 	}
 
+	var id int
+	if p.chunkFn != nil {
+		id = p.chunkID(v)
+	} else if p.batchSize > 0 {
+		id = rand.Intn(p.poolSize) //nolint:gosec // no need for secure random here
+	}
+	itemCh, batchCh := p.channels(id)
 	if p.batchSize == 0 {
-		// direct submission mode
-		ch := p.sharedCh
-		if p.chunkFn != nil {
-			ch = p.workersCh[p.chunkID(v)]
-		}
 		select {
-		case ch <- v:
-		case <-p.ctx.Done(): // workers don't read the channel any more
+		case itemCh <- v:
+		case <-p.ctx.Done():
 		}
 		return
 	}
 
-	// batching mode
-	var id int
-	if p.chunkFn != nil {
-		id = p.chunkID(v)
-	} else {
-		id = rand.Intn(p.poolSize) //nolint:gosec // no need for secure random here
-	}
-
-	// add to accumulator
 	p.accumulators[id] = append(p.accumulators[id], v)
-
-	// check if we should flush
-	var shouldFlush bool
+	batch := p.accumulators[id]
 	select {
-	case <-p.ctx.Done():
-		shouldFlush = true // always flush on context cancellation
+	case <-p.ctx.Done(): // a ready worker may still take a partial batch
 	default:
-		// in normal case, flush only when batch is full
-		shouldFlush = len(p.accumulators[id]) >= p.batchSize
+		if len(batch) < p.batchSize {
+			return
+		}
 	}
 
-	if shouldFlush && len(p.accumulators[id]) > 0 {
-		if p.chunkFn == nil {
-			select {
-			case p.sharedBatchCh <- p.accumulators[id]:
-			case <-p.ctx.Done(): // handle case where channel send would block
-				return
-			}
-		} else {
-			select {
-			case p.workerBatchCh[id] <- p.accumulators[id]:
-			case <-p.ctx.Done():
-				return
-			}
-		}
+	select {
+	case batchCh <- batch:
 		p.accumulators[id] = make([]T, 0, p.batchSize)
+	case <-p.ctx.Done():
 	}
+}
+
+// channels returns the pair shared by all workers, or the worker's own pair with WithChunkFn
+func (p *WorkerGroup[T]) channels(id int) (itemCh chan T, batchCh chan []T) {
+	if p.chunkFn == nil {
+		return p.sharedCh, p.sharedBatchCh
+	}
+	return p.workersCh[id], p.workerBatchCh[id]
 }
 
 // chunkID returns ID of the worker for the item's key
@@ -313,12 +269,7 @@ func (p *WorkerGroup[T]) Go(ctx context.Context) error {
 	// start all goroutines (workers)
 	for i := range p.poolSize {
 		withWorkerIDctx := metrics.WithWorkerID(metricsCtx, i)
-		workerCh := p.sharedCh
-		batchCh := p.sharedBatchCh
-		if p.chunkFn != nil {
-			workerCh = p.workersCh[i]
-			batchCh = p.workerBatchCh[i]
-		}
+		workerCh, batchCh := p.channels(i)
 		r := workerRequest[T]{inCh: workerCh, batchCh: batchCh, m: p.metrics, id: i}
 		p.eg.Go(p.workerProc(withWorkerIDctx, r))
 	}
@@ -348,73 +299,45 @@ func (p *WorkerGroup[T]) workerProc(wCtx context.Context, r workerRequest[T]) fu
 
 		lastActivity := time.Now()
 
-		// processItem handles a single item with metrics
-		processItem := func(v T) error {
-			waitTime := time.Since(lastActivity)
-			r.m.AddWaitTime(r.id, waitTime)
-
-			procEndTmr := r.m.StartTimer(r.id, metrics.TimerProc)
-
-			if err := worker.Do(wCtx, v); err != nil {
-				procEndTmr()
-				lastActivity = time.Now() // update after processing completes
-				r.m.IncErrors(r.id)
-				totalErrs++
-				err = fmt.Errorf("worker %d failed: %w", r.id, err)
-				if !p.continueOnError {
-					return err
-				}
-				p.addItemError(err)
-				return nil // continue on error
-			}
-			procEndTmr()
-			lastActivity = time.Now() // update after processing completes
-			r.m.IncProcessed(r.id)
-			return nil
-		}
-
-		// processBatch handles batch of items
-		processBatch := func(items []T) error {
-			waitTime := time.Since(lastActivity)
-			r.m.AddWaitTime(r.id, waitTime)
-
-			procEndTmr := r.m.StartTimer(r.id, metrics.TimerProc)
-
-			for _, v := range items {
-				if err := worker.Do(wCtx, v); err != nil {
-					r.m.IncErrors(r.id)
-					totalErrs++
-					err = fmt.Errorf("worker %d failed: %w", r.id, err)
-					if !p.continueOnError {
-						procEndTmr()
-						lastActivity = time.Now() // update after processing completes
-						return err
-					}
-					p.addItemError(err)
-					continue
-				}
+		recordResult := func(err error) error {
+			if err == nil {
 				r.m.IncProcessed(r.id)
+				return nil
 			}
-			procEndTmr()
-			lastActivity = time.Now() // update after processing completes
+			r.m.IncErrors(r.id)
+			totalErrs++
+			err = fmt.Errorf("worker %d failed: %w", r.id, err)
+			if !p.continueOnError {
+				return err
+			}
+			p.addItemError(err)
 			return nil
 		}
 
-		// track if channels are closed
-		normalClosed := false
-		batchClosed := false
+		processItem := func(v T) error {
+			r.m.AddWaitTime(r.id, time.Since(lastActivity))
+			end := r.m.StartTimer(r.id, metrics.TimerProc)
+			err := worker.Do(wCtx, v)
+			end()
+			lastActivity = time.Now()
+			return recordResult(err)
+		}
 
-		// main processing loop
-		for {
-			if normalClosed && batchClosed {
-				r.m.AddWaitTime(r.id, time.Since(lastActivity)) // no item follows to record this wait
-
-				// select may pick the closed channels over a ready wCtx.Done(), so caller's
-				// cancellation has to be reported here as well, otherwise an aborted run looks
-				// successful. checked on callerCtx, as wCtx is also cancelled by a failing worker
-				return p.finishWorker(wCtx, r.id, worker, p.callerCtx.Err(), totalErrs)
+		processBatch := func(items []T) error {
+			r.m.AddWaitTime(r.id, time.Since(lastActivity))
+			end := r.m.StartTimer(r.id, metrics.TimerProc)
+			var err error
+			for _, v := range items {
+				if err = recordResult(worker.Do(wCtx, v)); err != nil {
+					break
+				}
 			}
+			end()
+			lastActivity = time.Now()
+			return err
+		}
 
+		for r.inCh != nil || r.batchCh != nil {
 			select {
 			case <-wCtx.Done():
 				r.m.AddWaitTime(r.id, time.Since(lastActivity))
@@ -422,7 +345,7 @@ func (p *WorkerGroup[T]) workerProc(wCtx context.Context, r workerRequest[T]) fu
 
 			case v, ok := <-r.inCh:
 				if !ok {
-					normalClosed = true
+					r.inCh = nil
 					continue
 				}
 				if err := processItem(v); err != nil {
@@ -431,7 +354,7 @@ func (p *WorkerGroup[T]) workerProc(wCtx context.Context, r workerRequest[T]) fu
 
 			case batch, ok := <-r.batchCh:
 				if !ok {
-					batchClosed = true
+					r.batchCh = nil
 					continue
 				}
 				if err := processBatch(batch); err != nil {
@@ -439,6 +362,11 @@ func (p *WorkerGroup[T]) workerProc(wCtx context.Context, r workerRequest[T]) fu
 				}
 			}
 		}
+
+		// closed channels can win the select over cancellation. only the caller's context
+		// distinguishes a canceled run from a worker failure.
+		r.m.AddWaitTime(r.id, time.Since(lastActivity))
+		return p.finishWorker(wCtx, r.id, worker, p.callerCtx.Err(), totalErrs)
 	}
 }
 
@@ -496,10 +424,7 @@ func (p *WorkerGroup[T]) addFinishError(err error) {
 	p.finishErr = joinErrors(p.finishErr, err)
 }
 
-// completionCtx is the context of the pool completion callback. cancellation, deadline and cause
-// come from the context passed to Go and values, metrics among them, from the worker context. the
-// worker context is also cancelled by a failing peer worker, which may happen before or after the
-// last worker starts the callback, so it can't decide whether the callback keeps running
+// completionCtx takes cancellation, deadline and cause from the caller and values from the worker.
 type completionCtx struct {
 	context.Context // caller's context: Deadline, Done, Err
 	values          context.Context
@@ -515,8 +440,7 @@ func (c completionCtx) Value(key any) any {
 	return c.Context.Value(key)
 }
 
-// waitWorkers waits for every worker and adds the errors the errgroup doesn't have, the ones of a pool
-// that continues on error and the pool completion error
+// waitWorkers waits for all workers and combines worker and completion errors.
 func (p *WorkerGroup[T]) waitWorkers() error {
 	err := p.eg.Wait()
 	if p.continueOnError {
@@ -558,7 +482,10 @@ func (p *WorkerGroup[T]) Close(ctx context.Context) error {
 		return ctxErr
 	}
 
-	// wait for workers with context respect
+	return p.waitWithContext(ctx)
+}
+
+func (p *WorkerGroup[T]) waitWithContext(ctx context.Context) error {
 	done := make(chan error, 1)
 	go func() {
 		done <- p.waitWorkers()
@@ -588,11 +515,7 @@ func (p *WorkerGroup[T]) flushAccumulators(ctx context.Context) error {
 			continue
 		}
 
-		ch := p.sharedBatchCh
-		if p.chunkFn != nil {
-			ch = p.workerBatchCh[i]
-		}
-
+		_, ch := p.channels(i)
 		select {
 		case ch <- acc:
 		case <-ctx.Done():
@@ -608,23 +531,10 @@ func (p *WorkerGroup[T]) flushAccumulators(ctx context.Context) error {
 // Wait till all workers completed.
 // Respects context cancellation and timeouts.
 func (p *WorkerGroup[T]) Wait(ctx context.Context) error {
-	// if context already cancelled, return immediately
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-
-	// wait for workers with context respect
-	done := make(chan error, 1)
-	go func() {
-		done <- p.waitWorkers()
-	}()
-
-	select {
-	case err := <-done:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return p.waitWithContext(ctx)
 }
 
 // Metrics returns combined metrics from all workers
@@ -645,29 +555,17 @@ func (p *WorkerGroup[T]) Use(middlewares ...Middleware[T]) *WorkerGroup[T] {
 		return p
 	}
 
-	// if we have a worker maker (stateful), wrap it
-	if p.workerMaker != nil {
-		originalMaker := p.workerMaker
-		p.workerMaker = func() Worker[T] {
-			worker := originalMaker()
-			// apply middlewares in order from last to first
-			// this makes first middleware outermost
-			wrapped := worker
-			for _, v := range slices.Backward(middlewares) {
-				prev := wrapped
-				wrapped = v(prev)
-			}
-			return wrapped
+	wrap := func(w Worker[T]) Worker[T] {
+		for _, mw := range slices.Backward(middlewares) {
+			w = mw(w)
 		}
-		return p
+		return w
 	}
-
-	// for stateless worker, just wrap it directly
-	wrapped := p.worker
-	for _, v := range slices.Backward(middlewares) {
-		prev := wrapped
-		wrapped = v(prev)
+	if p.workerMaker != nil {
+		maker := p.workerMaker
+		p.workerMaker = func() Worker[T] { return wrap(maker()) }
+	} else {
+		p.worker = wrap(p.worker)
 	}
-	p.worker = wrapped
 	return p
 }

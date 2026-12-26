@@ -2,6 +2,7 @@ package pool
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -31,6 +32,48 @@ func TestCollector_Basic(t *testing.T) {
 
 	require.NoError(t, lastErr)
 	require.Equal(t, []string{"test1", "test2", "test3"}, values)
+}
+
+func TestCollector_WithPool(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+		want []int
+	}{
+		{"all results", nil, []int{1, 2, 3, 4, 5}},
+		{"worker fails", errors.New("worker failed"), []int{1, 2, 3}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			collector := NewCollector[int](ctx, 1)
+			p := New[int](1, WorkerFunc[int](func(_ context.Context, v int) error {
+				if v == 4 && tt.err != nil {
+					return tt.err
+				}
+				collector.Submit(v)
+				return nil
+			})).WithBatchSize(2)
+			require.NoError(t, p.Go(ctx))
+
+			poolErr := make(chan error, 1)
+			go func() {
+				for i := 1; i <= 5; i++ {
+					p.Submit(i)
+				}
+				poolErr <- p.Close(context.WithoutCancel(ctx))
+				collector.Close()
+			}()
+
+			var got []int
+			for v, err := range collector.Iter() {
+				require.NoError(t, err)
+				got = append(got, v)
+			}
+			require.Equal(t, tt.want, got)
+			require.ErrorIs(t, <-poolErr, tt.err)
+		})
+	}
 }
 
 func TestCollector_ContextCancellation(t *testing.T) {

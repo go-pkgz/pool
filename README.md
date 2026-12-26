@@ -354,43 +354,7 @@ p := pool.New[string](2, worker).WithContinueOnError()
 
 ### Collecting Results
 
-The pool package includes a powerful Collector for gathering results from workers:
-
-```go
-// create a collector for results
-collector := pool.NewCollector[Result](ctx, 10)
-
-// worker that produces results
-worker := pool.WorkerFunc[Input](func(ctx context.Context, v Input) error {
-    result := process(v)
-    collector.Submit(result)
-    return nil
-})
-
-p := pool.New[Input](2, worker)
-p.Go(ctx)
-
-// submit work and cleanup in background
-go func() {
-    submitWork(p)
-    // workers submit to the collector until the last one is done
-    if err := p.Close(context.WithoutCancel(ctx)); err != nil {
-        log.Printf("pool failed: %v", err) // the collector knows about a cancellation only
-    }
-    collector.Close()
-}()
-
-// process results as they arrive
-for v, err := range collector.Iter() {
-    if err != nil {
-        log.Printf("collection cancelled: %v", err)
-        return
-    }
-    // use v immediately
-}
-```
-
-See the [Collector section](#collector) for detailed documentation and advanced usage patterns.
+Use a [collector](#basic-usage) to read results while workers run. The producer closes the pool first, then closes the collector once all workers have finished.
 
 ### Metrics and Monitoring
 
@@ -587,47 +551,47 @@ Workers → Submit() → [Buffered Channel] → Iter()/All() → Consumer
 
 ### Basic Usage
 
-```go
-// create a collector with buffer size matching worker count
-collector := pool.NewCollector[Result](ctx, workerCount)
+Start the pool and collector with the same context. Submit items in a separate goroutine so the caller can drain the collector even when its buffer fills up.
 
-// worker submits results to collector
+```go
+collector := pool.NewCollector[Result](ctx, workerCount)
 worker := pool.WorkerFunc[Input](func(ctx context.Context, v Input) error {
-    result := processInput(v)
-    collector.Submit(result) // non-blocking if buffer has space
+    collector.Submit(processInput(v))
     return nil
 })
 
-// create and start pool
 p := pool.New[Input](workerCount, worker)
-p.Go(ctx)
+if err := p.Go(ctx); err != nil {
+    return err
+}
 
-// submit work in background
 go func() {
     for _, item := range items {
         p.Submit(item)
     }
 
-    // signal no more work and wait for all workers, also if ctx is cancelled, as they submit to the collector
+    // wait for all workers even if ctx is canceled
     if err := p.Close(context.WithoutCancel(ctx)); err != nil {
-        log.Printf("pool failed: %v", err) // the collector knows about a cancellation only
+        log.Printf("pool failed: %v", err)
     }
-    collector.Close() // signal no more results
+    collector.Close()
 }()
 
-// consume results
 for result, err := range collector.Iter() {
     if err != nil {
-        return err // context cancelled
+        return err
     }
-    // process result
+    processResult(result)
 }
 ```
+
+Only `p.Close` uses `context.WithoutCancel` because a worker that submits to a closed collector can panic. Check both errors. `p.Close` reports worker failures, and `collector.Iter` reports cancellation even if the collector is already closed.
 
 ### Advanced Patterns
 
 #### Pattern 1: Error Collection
-Collect both successful results and errors in a unified way:
+
+To keep processing after a job fails, include the error in the result. In [Basic Usage](#basic-usage), use `Job` as the pool's input type and replace the worker and result loop as follows.
 
 ```go
 type Result struct {
@@ -636,8 +600,7 @@ type Result struct {
     JobID   int
 }
 
-collector := pool.NewCollector[Result](ctx, workers)
-
+collector := pool.NewCollector[Result](ctx, workerCount)
 worker := pool.WorkerFunc[Job](func(ctx context.Context, job Job) error {
     value, err := processJob(job)
     collector.Submit(Result{
@@ -645,10 +608,13 @@ worker := pool.WorkerFunc[Job](func(ctx context.Context, job Job) error {
         Value: value,
         Error: err,
     })
-    return nil // always return nil to continue processing
+    return nil
 })
+```
 
-// process results and errors together
+Keep the pool startup and producer goroutine from the example above. Read each job's error separately from the iterator error.
+
+```go
 for result, err := range collector.Iter() {
     if err != nil {
         return err // context error
@@ -662,7 +628,8 @@ for result, err := range collector.Iter() {
 ```
 
 #### Pattern 2: Pipeline Processing
-Chain multiple pools with collectors for pipeline processing:
+
+Follow [Basic Usage](#basic-usage) at both ends of the pipeline. Feed the parser and close its collector after the parser finishes. Read the transformer's results while both pools run. The goroutine connecting the stages closes the transformer even if iteration stops on cancellation.
 
 ```go
 // Stage 1: Parse data
@@ -680,7 +647,7 @@ transformPool.Go(ctx)
 go func() {
     for parsed, err := range parseCollector.Iter() {
         if err != nil {
-            return
+            break
         }
         transformPool.Submit(parsed)
     }
@@ -772,29 +739,8 @@ if err != nil {
    ```
 
 2. **Proper Cleanup Sequence**
-   ```go
-   go func() {
-       // 1. Submit all items. In the background too, as Submit waits for room when workers are busy
-       for _, item := range items {
-           p.Submit(item)
-       }
 
-       // 2. Close pool (no more work). It has to wait for all workers, also if ctx is cancelled,
-       // because a worker submitting to a closed collector panics. Check the error, a failed worker
-       // stops the pool, but the collector knows about a cancellation only
-       if err := p.Close(context.WithoutCancel(ctx)); err != nil {
-           log.Printf("pool failed: %v", err)
-       }
-
-       // 3. Close collector (no more results)
-       collector.Close()
-   }()
-   
-   // 4. Process results while workers finish, otherwise they block on a full buffer
-   for result, err := range collector.Iter() {
-       // ...
-   }
-   ```
+   Follow [Basic Usage](#basic-usage). Keep reading while the producer waits for the pool to finish, then let the producer close the collector.
 
 3. **Context Handling**
    ```go

@@ -752,29 +752,30 @@ func TestPool_WorkerCompletion(t *testing.T) {
 }
 
 func TestPool_WaitTimeAccuracy(t *testing.T) {
-	t.Run("measures idle time between tasks", func(t *testing.T) {
-		worker := WorkerFunc[int](func(ctx context.Context, v int) error {
-			time.Sleep(10 * time.Millisecond) // fixed processing time
-			return nil
+	for _, size := range []int{0, 1} {
+		t.Run(fmt.Sprintf("measures idle time between tasks/batch size %d", size), func(t *testing.T) {
+			first := make(chan struct{})
+			var waits [2]time.Duration
+			worker := WorkerFunc[int](func(ctx context.Context, v int) error {
+				// sample on the only worker to exclude the wait before the first item and after the last
+				waits[v] = metrics.Get(ctx).GetStats().WaitTime
+				if v == 0 {
+					close(first)
+				}
+				return nil
+			})
+
+			p := New[int](1, worker).WithBatchSize(size)
+			require.NoError(t, p.Go(t.Context()))
+			p.Submit(0)
+			waitClosed(t, first, "first item was not processed")
+			time.Sleep(10 * time.Millisecond) // the worker has nothing to do
+			p.Submit(1)
+			require.NoError(t, p.Close(t.Context()))
+
+			assert.Greater(t, waits[1], waits[0], "the second item should add to the worker's wait time")
 		})
-
-		p := New[int](1, worker)
-		require.NoError(t, p.Go(context.Background()))
-
-		// submit first task
-		p.Submit(1)
-		waitPeriod := 50 * time.Millisecond
-		time.Sleep(waitPeriod) // deliberate wait
-		p.Submit(2)
-
-		require.NoError(t, p.Close(context.Background()))
-		stats := p.Metrics().GetStats()
-
-		// allow for some variance in timing
-		minExpectedWait := 35 * time.Millisecond // 70% of wait period
-		assert.Greater(t, stats.WaitTime, minExpectedWait,
-			"wait time (%v) should be greater than %v", stats.WaitTime, minExpectedWait)
-	})
+	}
 
 	startIdle := func(ctx context.Context, t *testing.T) *WorkerGroup[int] {
 		t.Helper()
@@ -1039,6 +1040,39 @@ func TestMiddleware_ExecutionOrder(t *testing.T) {
 	assert.Equal(t, expected, order.String(), "middleware execution order should match HTTP middleware pattern")
 }
 
+func TestMiddleware_StatefulOrder(t *testing.T) {
+	var wraps atomic.Int32
+	mark := func(name string) Middleware[string] {
+		return func(next Worker[string]) Worker[string] {
+			wraps.Add(1)
+			return WorkerFunc[string](func(ctx context.Context, v string) error {
+				return next.Do(ctx, v+name)
+			})
+		}
+	}
+
+	var got [2][]string
+	p := NewStateful[string](2, func() Worker[string] {
+		return WorkerFunc[string](func(ctx context.Context, v string) error {
+			id := metrics.WorkerID(ctx)
+			got[id] = append(got[id], v+" worker")
+			return nil
+		})
+	}).WithChunkFn(func(v string) string { return v }).
+		Use(mark(" first"), mark(" second")).Use(mark(" outer"))
+
+	assert.Zero(t, wraps.Load())
+	require.NoError(t, p.Go(t.Context()))
+	for _, v := range []string{"a", "b", "a", "b"} {
+		p.Submit(v)
+	}
+	require.NoError(t, p.Close(t.Context()))
+
+	assert.Equal(t, int32(6), wraps.Load(), "three wrappers per worker, made once")
+	a, b := "a outer first second worker", "b outer first second worker"
+	assert.Equal(t, [2][]string{{a, a}, {b, b}}, got)
+}
+
 func TestMiddleware_ErrorHandling(t *testing.T) {
 	errTest := errors.New("test error")
 	var processed atomic.Int32
@@ -1150,41 +1184,36 @@ func TestMiddleware_Practical(t *testing.T) {
 }
 
 func TestPool_Batch(t *testing.T) {
-	t.Run("basic batching", func(t *testing.T) {
-		var batches [][]string
-		var mu sync.Mutex
+	for name, chunkFn := range map[string]func(int) string{
+		"shared channel": nil,
+		"worker channel": func(int) string { return "key" },
+	} {
+		t.Run("basic batching/"+name, func(t *testing.T) {
+			release := make(chan struct{})
+			var processed []int
+			p := NewStateful[int](1, func() Worker[int] {
+				<-release // keep the queued batches available for inspection
+				return WorkerFunc[int](func(_ context.Context, v int) error {
+					processed = append(processed, v)
+					return nil
+				})
+			}).WithBatchSize(3).WithWorkerChanSize(8).WithChunkFn(chunkFn)
+			require.NoError(t, p.Go(t.Context()))
 
-		worker := WorkerFunc[string](func(_ context.Context, v string) error {
-			mu.Lock()
-			defer mu.Unlock()
-
-			// start new batch if no batches or current batch is full
-			if len(batches) == 0 || len(batches[len(batches)-1]) >= 3 {
-				batches = append(batches, []string{v})
-				return nil
+			ch := p.sharedBatchCh
+			if chunkFn != nil {
+				ch = p.workerBatchCh[0]
 			}
-
-			// add to current batch
-			batches[len(batches)-1] = append(batches[len(batches)-1], v)
-			return nil
+			for i := range 8 {
+				p.Submit(i)
+				assert.Len(t, ch, (i+1)/3, "after %d submissions", i+1)
+			}
+			assert.Equal(t, []int{6, 7}, p.accumulators[0])
+			close(release)
+			require.NoError(t, p.Close(t.Context()))
+			assert.Equal(t, []int{0, 1, 2, 3, 4, 5, 6, 7}, processed)
 		})
-
-		p := New[string](2, worker).WithBatchSize(3)
-		require.NoError(t, p.Go(context.Background()))
-
-		// submit 8 items - should make 2 full batches and 1 partial
-		for i := range 8 {
-			p.Submit(fmt.Sprintf("v%d", i))
-		}
-		require.NoError(t, p.Close(context.Background()))
-
-		mu.Lock()
-		defer mu.Unlock()
-		require.Len(t, batches, 3, "should have 3 batches")
-		assert.Len(t, batches[0], 3, "first batch should be full")
-		assert.Len(t, batches[1], 3, "second batch should be full")
-		assert.Len(t, batches[2], 2, "last batch should have remaining items")
-	})
+	}
 
 	t.Run("batching with chunk function", func(t *testing.T) {
 		var processed sync.Map
@@ -1266,37 +1295,28 @@ func TestPool_Batch(t *testing.T) {
 		mu.Unlock()
 	})
 
-	t.Run("batch metrics", func(t *testing.T) {
-		worker := WorkerFunc[string](func(_ context.Context, v string) error {
-			time.Sleep(time.Millisecond) // ensure some processing time
-			if strings.HasPrefix(v, "err") {
-				return fmt.Errorf("error processing %s", v)
+	for _, size := range []int{0, 3} {
+		t.Run(fmt.Sprintf("batch metrics/size %d", size), func(t *testing.T) {
+			worker := WorkerFunc[string](func(_ context.Context, v string) error {
+				if strings.HasPrefix(v, "err") {
+					return fmt.Errorf("error processing %s", v)
+				}
+				return nil
+			})
+
+			p := New[string](1, worker).WithBatchSize(size).WithContinueOnError()
+			require.NoError(t, p.Go(t.Context()))
+			for _, v := range []string{"ok1", "ok2", "err0", "ok3", "ok4", "err1", "ok5", "ok6", "err2"} {
+				p.Submit(v)
 			}
-			return nil
+			require.EqualError(t, p.Close(t.Context()), "total errors: 3, last error: worker 0 failed: error processing err2")
+
+			stats := p.Metrics().GetStats()
+			assert.Equal(t, 6, stats.Processed)
+			assert.Equal(t, 3, stats.Errors)
+			assert.Positive(t, stats.ProcessingTime)
 		})
-
-		p := New[string](1, worker).WithBatchSize(3).WithContinueOnError()
-		require.NoError(t, p.Go(context.Background()))
-
-		// submit exactly 9 items: 6 good (ok) and 3 errors (err)
-		items := []string{
-			"ok1", "ok2", "err0", // batch 1
-			"ok3", "ok4", "err1", // batch 2
-			"ok5", "ok6", "err2", // batch 3
-		}
-		for _, item := range items {
-			p.Submit(item)
-		}
-
-		err := p.Close(context.Background())
-		require.Error(t, err) // should have errors but continue
-
-		stats := p.Metrics().GetStats()
-		assert.Equal(t, 6, stats.Processed, "should process all ok items")
-		assert.Equal(t, 3, stats.Errors, "should count error items")
-		assert.Greater(t, stats.ProcessingTime, time.Duration(0),
-			"should accumulate processing time")
-	})
+	}
 
 	t.Run("batch context cancellation", func(t *testing.T) {
 		var processed []string
@@ -2008,32 +2028,23 @@ func TestPool_ChainedBatching(t *testing.T) {
 }
 
 func TestPool_HeavyBatching(t *testing.T) {
-	var processed atomic.Int32
-	var batches atomic.Int32
-
+	const items = 1000
+	var seen [items]atomic.Int32
 	worker := WorkerFunc[int](func(_ context.Context, v int) error {
-		processed.Add(1)
-		batches.Add(1)
-		time.Sleep(time.Duration(rand.Intn(10)) * time.Millisecond) // simulate work
+		seen[v].Add(1)
 		return nil
 	})
 
 	p := New[int](3, worker).WithBatchSize(10)
-	require.NoError(t, p.Go(context.Background()))
-
-	// submit items that should form complete and partial batches
-	const items = 1000
+	require.NoError(t, p.Go(t.Context()))
 	for i := range items {
 		p.Submit(i)
 	}
-	require.NoError(t, p.Close(context.Background()))
+	require.NoError(t, p.Close(t.Context()))
 
-	assert.Equal(t, int32(items), processed.Load(), "should process exactly as many items as submitted")
-
-	// log batch stats
-	t.Logf("Submitted: %d, Processed: %d, Batches: %d",
-		items, processed.Load(), batches.Load())
-	t.Logf("Average batch size: %.2f", float64(processed.Load())/float64(batches.Load()))
+	for i := range items {
+		require.Equal(t, int32(1), seen[i].Load(), "item %d", i)
+	}
 }
 
 func TestPool_BatchedSend(t *testing.T) {
@@ -2236,41 +2247,81 @@ func waitClosed(t *testing.T, ch <-chan struct{}, msg string) {
 	}
 }
 
-func TestPool_SubmitAfterCancel(t *testing.T) {
-	for name, chunkFn := range map[string]func(int) string{"shared channel": nil, "worker channel": func(int) string { return "key" }} {
-		t.Run(name, func(t *testing.T) {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			started, release := make(chan struct{}, 10), make(chan struct{})
-			p := New[int](1, WorkerFunc[int](func(context.Context, int) error {
-				started <- struct{}{}
-				<-release
-				return nil
-			})).WithBatchSize(0).WithChunkFn(chunkFn)
-			require.NoError(t, p.Go(ctx))
-			p.Submit(1)
-			<-started
-			p.Submit(2) // fills the channel
+// submitContext signals when Submit asks for Done for the last time, which is in the select that sends.
+type submitContext struct {
+	context.Context
+	checks  atomic.Int32 // left before the signal
+	sending chan struct{}
+}
 
-			done := make(chan struct{})
+func (c *submitContext) Done() <-chan struct{} {
+	if c.checks.Add(-1) == 0 {
+		close(c.sending)
+	}
+	return c.Context.Done()
+}
+
+func TestPool_SubmitAfterCancel(t *testing.T) {
+	key := func(int) string { return "key" }
+	for _, tt := range []struct {
+		name      string
+		batchSize int
+		chunkFn   func(int) string
+	}{
+		{"shared channel", 0, nil},
+		{"worker channel", 0, key},
+		{"shared batch channel", 2, nil},
+		{"worker batch channel", 2, key},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			started, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			p := New[int](1, WorkerFunc[int](func(_ context.Context, v int) error {
+				if v == 0 {
+					close(started)
+					<-release
+				}
+				return nil
+			})).WithBatchSize(tt.batchSize).WithChunkFn(tt.chunkFn)
+			require.NoError(t, p.Go(ctx))
+
+			size := max(1, tt.batchSize)
+			for i := range size {
+				p.Submit(i)
+			}
+			waitClosed(t, started, "worker did not start")
+
+			for range size { // fill the channel
+				p.Submit(1)
+			}
+			if tt.batchSize == 2 {
+				p.Submit(2) // the next item completes the batch
+			}
+
+			sending, done := make(chan struct{}), make(chan struct{})
+			submitCtx := &submitContext{Context: p.ctx, sending: sending}
+			submitCtx.checks.Store(2)
+			if tt.batchSize > 0 {
+				submitCtx.checks.Store(3) // one more to decide if the batch is sent
+			}
+			p.ctx = submitCtx
 			go func() {
 				defer close(done)
 				p.Submit(3)
 			}()
+			waitClosed(t, sending, "Submit did not get to the send")
 			select {
 			case <-done:
 				t.Fatal("submitted to a full channel")
-			case <-time.After(10 * time.Millisecond):
+			default:
 			}
-
 			cancel()
-			select {
-			case <-done:
-			case <-time.After(5 * time.Second):
-				t.Fatal("Submit still waits after the context is canceled")
-			}
-			close(release)
-			require.ErrorIs(t, p.Close(context.Background()), context.Canceled)
+			waitClosed(t, done, "Submit still waits after the context is canceled")
+			unblock()
+			require.ErrorIs(t, p.Close(t.Context()), context.Canceled)
 		})
 	}
 }
