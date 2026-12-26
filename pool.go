@@ -562,6 +562,7 @@ func (p *WorkerGroup[T]) Use(middlewares ...Middleware[T]) *WorkerGroup[T] {
 	if len(middlewares) == 0 {
 		return p
 	}
+	middlewares = slices.Clone(middlewares) // the caller can change the slice before a stateful pool makes its workers
 
 	wrap := func(w Worker[T]) Worker[T] {
 		for _, mw := range slices.Backward(middlewares) {

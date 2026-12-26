@@ -1085,6 +1085,37 @@ func TestMiddleware_StatefulOrder(t *testing.T) {
 	assert.Equal(t, [2][]string{{a, a}, {b, b}}, got)
 }
 
+func TestMiddleware_ReusedSlice(t *testing.T) {
+	mark := func(name string) Middleware[string] {
+		return func(next Worker[string]) Worker[string] {
+			return WorkerFunc[string](func(ctx context.Context, v string) error { return next.Do(ctx, v+name) })
+		}
+	}
+
+	var got string
+	worker := WorkerFunc[string](func(_ context.Context, v string) error {
+		got = v
+		return nil
+	})
+	for name, p := range map[string]*WorkerGroup[string]{
+		"stateless": New[string](1, worker),
+		"stateful":  NewStateful(1, func() Worker[string] { return worker }),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got = ""
+			stack := []Middleware[string]{mark(" first")}
+			p.Use(stack...)
+			stack[0] = mark(" second")
+			p.Use(stack...)
+
+			require.NoError(t, p.Go(t.Context()))
+			p.Submit("item")
+			require.NoError(t, p.Close(t.Context()))
+			assert.Equal(t, "item second first", got)
+		})
+	}
+}
+
 func TestMiddleware_ErrorHandling(t *testing.T) {
 	errTest := errors.New("test error")
 	var processed atomic.Int32
