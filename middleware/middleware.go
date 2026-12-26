@@ -28,25 +28,23 @@ func Retry[T any](maxAttempts int, baseDelay time.Duration) pool.Middleware[T] {
 		return pool.WorkerFunc[T](func(ctx context.Context, v T) error {
 			var lastErr error
 			for attempt := range maxAttempts {
-				var err error
-				if err = next.Do(ctx, v); err == nil {
+				lastErr = next.Do(ctx, v)
+				if lastErr == nil {
 					return nil
 				}
-				lastErr = err
+				if attempt == maxAttempts-1 {
+					break
+				}
 
-				// don't sleep after last attempt
-				if attempt < maxAttempts-1 {
-					// exponential backoff with jitter
-					delay := baseDelay * time.Duration(1<<uint(attempt)) //nolint:gosec // won't overflow, not that many attempts
-					// add up to 20% jitter
-					jitter := time.Duration(float64(delay) * 0.2 * rand.Float64()) //nolint:gosec // not for security
-					delay += jitter
+				// exponential backoff with up to 20% jitter
+				delay := baseDelay * time.Duration(1<<uint(attempt))           //nolint:gosec // won't overflow, not that many attempts
+				jitter := time.Duration(float64(delay) * 0.2 * rand.Float64()) //nolint:gosec // not for security
+				delay += jitter
 
-					select {
-					case <-ctx.Done():
-						return ctx.Err()
-					case <-time.After(delay):
-					}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(delay):
 				}
 			}
 			return fmt.Errorf("failed after %d attempts: %w", maxAttempts, lastErr)
