@@ -114,7 +114,7 @@ func makePool(cfg config) *pool.WorkerGroup[Task] {
 }
 
 func makeWorker() pool.Worker[Task] {
-	return pool.WorkerFunc[Task](func(ctx context.Context, task Task) error {
+	return pool.WorkerFunc[Task](func(_ context.Context, task Task) error {
 		// simulate some work, tasks with "fail" in the payload fail
 		if strings.Contains(task.Payload, "fail") {
 			return fmt.Errorf("failed to process task %s", task.ID)

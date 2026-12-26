@@ -47,7 +47,7 @@ The implementation demonstrates several key concepts:
 
 2. Pool Construction:
    ```go
-   func newCounterPool(ctx context.Context, workers int) *counterPool {
+   func newCounterPool(ctx context.Context, workers int, inputs []string) *counterPool {
        collector := pool.NewCollector[countData](ctx, workers)
        p := pool.New[stringData](workers, pool.WorkerFunc[stringData](
            func(ctx context.Context, n stringData) error {
@@ -60,13 +60,15 @@ The implementation demonstrates several key concepts:
 
 3. Pool Chaining:
    ```go
-   counter := newCounterPool(ctx, 2)
-   multiplier := newMultiplierPool(ctx, 4)
-   squares := newSquarePool(ctx, 4)
+   counter := newCounterPool(ctx, 2, inputs)
+   multiplier := newMultiplierPool(ctx, 4, inputs)
+   squares := newSquarePool(ctx, 4, inputs)
 
-   counter.Go(ctx)
-   multiplier.Go(ctx)
-   squares.Go(ctx)
+   if err := errors.Join(counter.Go(ctx), multiplier.Go(ctx), squares.Go(ctx)); err != nil {
+       return nil, fmt.Errorf("failed to start pools: %w", err)
+   }
+
+   closeErrs := make(chan error, 3) // one per pool, checked after the last iterator ends
 
    // pipe data between pools
    go func() {
@@ -76,7 +78,7 @@ The implementation demonstrates several key concepts:
            }
            multiplier.WorkerGroup.Submit(v)
        }
-       multiplier.WorkerGroup.Close(context.WithoutCancel(ctx))
+       closeErrs <- multiplier.WorkerGroup.Close(context.WithoutCancel(ctx))
        multiplier.Collector.Close()
    }()
    ```

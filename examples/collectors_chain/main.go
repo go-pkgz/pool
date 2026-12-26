@@ -5,8 +5,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,16 +48,16 @@ type counterPool struct {
 
 // newCounterPool creates a pool that counts 'a' chars in strings.
 // demonstrates pool construction pattern: collector -> worker -> pool.
-func newCounterPool(ctx context.Context, workers int) *counterPool {
+func newCounterPool(ctx context.Context, workers int, inputs []string) *counterPool {
 	collector := pool.NewCollector[countData](ctx, workers) // collector to gather results, buffer size == workers
 	p := pool.New[stringData](workers, pool.WorkerFunc[stringData](func(_ context.Context, n stringData) error {
 		time.Sleep(time.Duration(rand.Intn(5)) * time.Millisecond) // simulate heavy work
-		count := strings.Count(inputStrings[n.idx], "a")           // data keeps the index only, the string is in the global var
+		count := strings.Count(inputs[n.idx], "a")
 		if count > 2 {
 			// demonstrates filtering: only strings with >2 'a's passed to the next stage
 			collector.Submit(countData{idx: n.idx, count: count, ts: n.ts})
 		}
-		fmt.Printf("counted 'a' in %q -> %d, duration: %v\n", inputStrings[n.idx], count, time.Since(n.ts))
+		fmt.Printf("counted 'a' in %q -> %d, duration: %v\n", inputs[n.idx], count, time.Since(n.ts))
 		return nil
 	}))
 	return &counterPool{WorkerGroup: p.WithBatchSize(3), Collector: collector}
@@ -66,13 +68,13 @@ type multiplierPool struct {
 	*pool.Collector[multipliedData]
 }
 
-func newMultiplierPool(ctx context.Context, workers int) *multiplierPool {
+func newMultiplierPool(ctx context.Context, workers int, inputs []string) *multiplierPool {
 	collector := pool.NewCollector[multipliedData](ctx, workers)
 	p := pool.New[countData](workers, pool.WorkerFunc[countData](func(_ context.Context, n countData) error {
 		time.Sleep(time.Duration(rand.Intn(5)) * time.Millisecond)
 		multiplied := n.count * 10 // transform data: multiply by 10
 		fmt.Printf("multiplied: %d -> %d (src: %q, processing time: %v)\n",
-			n.count, multiplied, inputStrings[n.idx], time.Since(n.ts))
+			n.count, multiplied, inputs[n.idx], time.Since(n.ts))
 		collector.Submit(multipliedData{idx: n.idx, value: multiplied, ts: n.ts})
 		return nil
 	}))
@@ -84,12 +86,12 @@ type squarePool struct {
 	*pool.Collector[finalData]
 }
 
-func newSquarePool(ctx context.Context, workers int) *squarePool {
+func newSquarePool(ctx context.Context, workers int, inputs []string) *squarePool {
 	collector := pool.NewCollector[finalData](ctx, workers)
 	p := pool.New[multipliedData](workers, pool.WorkerFunc[multipliedData](func(_ context.Context, n multipliedData) error {
 		squared := n.value * n.value
 		fmt.Printf("squared: %d -> %d (src: %q, processing time: %v)\n",
-			n.value, squared, inputStrings[n.idx], time.Since(n.ts))
+			n.value, squared, inputs[n.idx], time.Since(n.ts))
 		time.Sleep(time.Duration(rand.Intn(5)) * time.Millisecond)
 		collector.Submit(finalData{idx: n.idx, result: squared})
 		return nil
@@ -100,16 +102,20 @@ func newSquarePool(ctx context.Context, workers int) *squarePool {
 // ProcessStrings demonstrates chaining multiple pools together to create a processing pipeline.
 // Each pool runs concurrently and processes items as they become available from the previous stage.
 func ProcessStrings(ctx context.Context, inputs []string) ([]finalData, error) {
+	inputs = slices.Clone(inputs) // workers may still read it after a cancellation made this function return
+
 	// create all pools before starting any processing
-	counter := newCounterPool(ctx, 2)
-	multiplier := newMultiplierPool(ctx, 4)
-	squares := newSquarePool(ctx, 4)
+	counter := newCounterPool(ctx, 2, inputs)
+	multiplier := newMultiplierPool(ctx, 4, inputs)
+	squares := newSquarePool(ctx, 4, inputs)
 
 	// start all pools' workers
 	// this is non-blocking operation, workers will start processing as soon as items are submitted
-	counter.Go(ctx)
-	multiplier.Go(ctx)
-	squares.Go(ctx)
+	if err := errors.Join(counter.Go(ctx), multiplier.Go(ctx), squares.Go(ctx)); err != nil {
+		return nil, fmt.Errorf("failed to start pools: %w", err)
+	}
+
+	closeErrs := make(chan error, 3) // one error per pool, buffered to not block after an early return
 
 	// first goroutine feeds input data into the pipeline
 	// we use a goroutine to simulate a real-world scenario where data is coming from an external source
@@ -121,7 +127,7 @@ func ProcessStrings(ctx context.Context, inputs []string) ([]finalData, error) {
 		}
 		// close pool and collector when all inputs are submitted. pools are closed without the cancellation of ctx,
 		// as Close has to wait for all workers: one submitting to a closed collector panics
-		counter.WorkerGroup.Close(context.WithoutCancel(ctx))
+		closeErrs <- counter.WorkerGroup.Close(context.WithoutCancel(ctx))
 		counter.Collector.Close()
 	}()
 
@@ -135,7 +141,7 @@ func ProcessStrings(ctx context.Context, inputs []string) ([]finalData, error) {
 			}
 			multiplier.WorkerGroup.Submit(v)
 		}
-		multiplier.WorkerGroup.Close(context.WithoutCancel(ctx))
+		closeErrs <- multiplier.WorkerGroup.Close(context.WithoutCancel(ctx))
 		multiplier.Collector.Close()
 	}()
 
@@ -147,7 +153,7 @@ func ProcessStrings(ctx context.Context, inputs []string) ([]finalData, error) {
 			}
 			squares.WorkerGroup.Submit(v)
 		}
-		squares.WorkerGroup.Close(context.WithoutCancel(ctx))
+		closeErrs <- squares.WorkerGroup.Close(context.WithoutCancel(ctx))
 		squares.Collector.Close()
 	}()
 
@@ -162,6 +168,10 @@ func ProcessStrings(ctx context.Context, inputs []string) ([]finalData, error) {
 		}
 		results = append(results, v)
 	}
+	// the iterator reports a cancellation only, a failed worker is reported by Close of its pool
+	if err := errors.Join(<-closeErrs, <-closeErrs, <-closeErrs); err != nil {
+		return nil, fmt.Errorf("failed to process: %w", err)
+	}
 
 	// print metrics showing how each pool performed
 	fmt.Printf("\nmetrics:\ncounter: %s\nmultiplier: %s\nsquares: %s\n",
@@ -169,11 +179,8 @@ func ProcessStrings(ctx context.Context, inputs []string) ([]finalData, error) {
 	return results, nil
 }
 
-// store input array in a global, workers read the strings from it by index
-var inputStrings []string
-
 func main() {
-	inputStrings = []string{
+	inputs := []string{
 		"banana",
 		"alabama",
 		"california",
@@ -190,13 +197,13 @@ func main() {
 		"baccarat",
 	}
 
-	res, err := ProcessStrings(context.Background(), inputStrings)
+	res, err := ProcessStrings(context.Background(), inputs)
 	if err != nil {
 		panic(err)
 	}
 	fmt.Println("\nFinal results:")
 	for _, v := range res {
-		fmt.Printf("src: %q, squared a-count: %d\n", inputStrings[v.idx], v.result)
+		fmt.Printf("src: %q, squared a-count: %d\n", inputs[v.idx], v.result)
 	}
 	fmt.Printf("\nTotal: %d", len(res))
 }
