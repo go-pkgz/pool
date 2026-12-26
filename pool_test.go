@@ -764,26 +764,28 @@ func TestPool_WorkerCompletion(t *testing.T) {
 func TestPool_WaitTimeAccuracy(t *testing.T) {
 	for _, size := range []int{0, 1} {
 		t.Run(fmt.Sprintf("measures idle time between tasks/batch size %d", size), func(t *testing.T) {
-			first := make(chan struct{})
+			started, first := make(chan struct{}), make(chan struct{})
 			var waits [2]time.Duration
-			worker := WorkerFunc[int](func(ctx context.Context, v int) error {
-				// sample on the only worker to exclude the wait before the first item and after the last
-				waits[v] = metrics.Get(ctx).GetStats().WaitTime
-				if v == 0 {
-					close(first)
-				}
-				return nil
-			})
-
-			p := New[int](1, worker).WithBatchSize(size)
+			p := NewStateful[int](1, func() Worker[int] {
+				close(started)
+				return WorkerFunc[int](func(ctx context.Context, v int) error {
+					waits[v] = metrics.Get(ctx).GetStats().WaitTime
+					if v == 0 {
+						close(first)
+					}
+					return nil
+				})
+			}).WithBatchSize(size)
 			require.NoError(t, p.Go(t.Context()))
+			waitClosed(t, started, "worker did not start")
+			time.Sleep(50 * time.Millisecond)
 			p.Submit(0)
 			waitClosed(t, first, "first item was not processed")
-			time.Sleep(10 * time.Millisecond) // the worker has nothing to do
+			time.Sleep(50 * time.Millisecond)
 			p.Submit(1)
 			require.NoError(t, p.Close(t.Context()))
-
-			assert.Greater(t, waits[1], waits[0], "the second item should add to the worker's wait time")
+			assert.Greater(t, waits[0], 35*time.Millisecond, "wait before the first item")
+			assert.Greater(t, waits[1]-waits[0], 35*time.Millisecond, "wait before the second item")
 		})
 	}
 
