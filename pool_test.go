@@ -523,18 +523,18 @@ func TestPool_ContinueOnErrorOtherWorkers(t *testing.T) {
 	})
 
 	t.Run("the last failed item is reported, not the last worker", func(t *testing.T) {
-		processing, failed := make(chan struct{}), make(chan struct{})
-		p := New[string](2, WorkerFunc[string](func(_ context.Context, v string) error {
+		processing := make(chan struct{})
+		var p *WorkerGroup[string]
+		p = New[string](2, WorkerFunc[string](func(_ context.Context, v string) error {
 			switch v {
 			case "a": // worker 0, fails first and is done last
 				return errFailed
 			case "c": // worker 0
 				close(processing)
-				<-failed
+				assert.Eventually(t, func() bool { return p.activeWorkers.Load() == 1 }, 5*time.Second, time.Millisecond)
 				return nil
 			default: // worker 1
 				<-processing
-				defer close(failed)
 				return errors.New("failed last")
 			}
 		})).WithChunkFn(func(v string) string {
