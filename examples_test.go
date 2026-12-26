@@ -467,7 +467,7 @@ func Example_middleware() {
 		}
 	}
 
-	// create pool with both middleware - retry first since we want logging to be outermost
+	// create pool with both middleware - retry first, so it is outermost and each attempt is logged
 	p := New[string](1, worker).Use(retry(2), logging)
 	p.Go(context.Background())
 

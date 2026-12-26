@@ -20,7 +20,8 @@
 //	}
 //
 //	func (w *dbWorker) Do(ctx context.Context, v string) error {
-//	    return w.conn.ExecContext(ctx, "INSERT INTO items (value) VALUES (?)", v)
+//	    _, err := w.conn.ExecContext(ctx, "INSERT INTO items (value) VALUES (?)", v)
+//	    return err
 //	}
 //
 // 2. Function adapter for simple stateless workers:

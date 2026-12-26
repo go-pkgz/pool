@@ -7,7 +7,7 @@ This example demonstrates how to use WorkerFunc with [go-pkgz/pool](https://gith
 This example uses a stateless approach where:
 1. Workers are simple functions (WorkerFunc) without any state
 2. All workers share a common collector for results
-3. Word counting is done at the end in the main goroutine
+3. The main goroutine counts the words while the workers run
 
 This is simpler than the stateful approach when:
 - Workers don't need to maintain state
@@ -17,7 +17,7 @@ This is simpler than the stateful approach when:
 ## Installation
 
 ```bash
-# assuming you are in go-pkgz/pool/examples/tokenizer
+# assuming you are in go-pkgz/pool/examples/tokenizer_stateless
 go build
 ```
 
@@ -65,7 +65,10 @@ p := pool.New[string](workers, worker).
 3. Result collection:
 ```go
 wordCounts := make(map[string]int)
-for word := range collector.Iter() {
+for word, err := range collector.Iter() {
+    if err != nil {
+        return err
+    }
     wordCounts[word]++
 }
 ```
@@ -74,12 +77,12 @@ for word := range collector.Iter() {
 
 ```
 File Reader         Worker Pool         Collector         Word Counter
-(main goroutine) → (N workers)   →   (shared channel) → (main goroutine)
+(own goroutine)  → (N workers)   →   (shared channel) → (main goroutine)
 reads lines        tokenize text      buffers words      counts frequencies
 ```
 
 The program flow:
-1. Main goroutine reads file line by line
+1. A separate goroutine reads file line by line
 2. Pool distributes lines to worker functions
 3. Workers break lines into words and submit to shared collector
 4. Main goroutine counts word frequencies from collector

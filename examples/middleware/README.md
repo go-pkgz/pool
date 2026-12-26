@@ -46,7 +46,7 @@ go run main.go [options]
 
 Options:
 - `-workers` - number of worker goroutines (default: 2)
-- `-retries` - number of retries for failed tasks (default: 3)
+- `-retries` - maximum number of attempts for each task, the first one included (default: 3)
 
 Example:
 ```bash
@@ -75,10 +75,10 @@ The implementation demonstrates several key concepts:
    ```go
    pool.New[Task](workers, makeWorker()).Use(
        middleware.Validator(validator),     // validate first
-       middleware.Retry[Task](retries),    // then retry on failure
+       middleware.Retry[Task](retries, time.Second), // then retry on failure
        middleware.Recovery[Task](handler), // recover from panics
        middleware.RateLimiter[Task](5, 3), // rate limit to 5/sec
-       customLogger,                       // log everything
+       customLogger,                       // log each attempt
    )
    ```
 

@@ -12,8 +12,8 @@ import (
 	"github.com/go-pkgz/pool"
 )
 
-// Retry returns a middleware that retries failed operations up to maxAttempts times
-// with exponential backoff between retries.
+// Retry returns a middleware that runs an operation up to maxAttempts times, until it succeeds,
+// with exponential backoff between attempts. If maxAttempts is not positive, it is 3.
 // baseDelay is used as the initial delay between retries, and each subsequent retry
 // increases the delay exponentially (baseDelay * 2^attempt) with some random jitter.
 func Retry[T any](maxAttempts int, baseDelay time.Duration) pool.Middleware[T] {
@@ -55,8 +55,8 @@ func Retry[T any](maxAttempts int, baseDelay time.Duration) pool.Middleware[T] {
 }
 
 // Timeout returns a middleware that adds a timeout to each operation.
-// If the operation takes longer than the specified timeout, it will be cancelled
-// and return context.DeadlineExceeded error.
+// The context passed to the operation is canceled after the timeout, and the operation has to respect it:
+// one that ignores the context runs to its end, and its result is returned.
 func Timeout[T any](timeout time.Duration) pool.Middleware[T] {
 	if timeout <= 0 {
 		timeout = time.Minute // default to 1 minute
@@ -119,7 +119,7 @@ func Validator[T any](validator func(T) error) pool.Middleware[T] {
 // Example:
 //
 //	// Allow 10 tasks per second with a burst of 20
-//	pool.Use(middleware.RateLimiter[Task](10, 20))
+//	p.Use(middleware.RateLimiter[Task](10, 20))
 func RateLimiter[T any](rateLimit float64, burst int) pool.Middleware[T] {
 	// validate inputs
 	if rateLimit <= 0 {

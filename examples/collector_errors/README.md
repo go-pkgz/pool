@@ -131,7 +131,7 @@ The program follows this architecture:
 
 ```
 Job Submission    →    Worker Pool    →    Result Collector    →    Error Analyzer
-(main goroutine)       (N workers)         (buffer channel)        (main goroutine)
+(own goroutine)        (N workers)         (buffer channel)        (main goroutine)
 submits jobs           processes jobs      collects results        categorizes errors
                        with random         from workers            generates reports
                        success/failure                             calculates statistics

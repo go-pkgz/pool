@@ -98,11 +98,16 @@ func main() {
 		}
 	}()
 
-	// wait for pool to finish
-	if err := p.Wait(ctx); err != nil {
-		log.Printf("pool error: %v", err)
-	}
-	collector.Close()
+	// wait for pool to finish and then close collector, in background, as the words are read below.
+	// not limited by the timeout, as a worker submitting to a closed collector panics
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := p.Wait(context.WithoutCancel(ctx)); err != nil {
+			log.Printf("pool error: %v", err)
+		}
+		collector.Close()
+	}()
 
 	// count words from collector
 	wordCounts := make(map[string]int)
@@ -116,7 +121,8 @@ func main() {
 		totalWords++
 	}
 
-	// get pool metrics
+	// get pool metrics. after a timeout, workers can still update them
+	<-done
 	stats := p.Metrics().GetStats()
 	fmt.Printf("\nProcessing stats:\n")
 	fmt.Printf("Processed lines: %d\n", stats.Processed)

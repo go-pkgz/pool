@@ -62,9 +62,11 @@ func main() {
 		}
 	}()
 
+	done := make(chan struct{})
 	go func() {
-		// wait for all jobs to finish
-		err := p.Wait(ctx) // wait for all jobs to finish
+		defer close(done)
+		// not limited by the timeout, a worker submitting to a closed collector panics
+		err := p.Wait(context.WithoutCancel(ctx))
 		if err != nil && *verbose {
 			fmt.Printf("Pool wait error: %v\n", err)
 		}
@@ -91,7 +93,8 @@ func main() {
 		}
 	}
 
-	// print processing summary
+	// print processing summary. after a timeout, workers can still update the metrics
+	<-done
 	stats := p.Metrics().GetStats()
 	fmt.Printf("\nProcessing summary:\n")
 	fmt.Printf("Total jobs:        %d\n", *jobs)

@@ -12,7 +12,7 @@ Demonstrates `WithPoolCompleteFn` callback that runs once when all workers finis
 
 | Callback | When it runs | Use case |
 |----------|-------------|----------|
-| `WithWorkerCompleteFn` | Once per worker, when that worker finishes | Collect per-worker results |
+| `WithWorkerCompleteFn` | Once per worker, when that worker finishes without an error, or in any case with `WithContinueOnError` | Collect per-worker results |
 | `WithPoolCompleteFn` | Once, when ALL workers have finished | Final aggregation, cleanup, trigger downstream |
 
 ## Running

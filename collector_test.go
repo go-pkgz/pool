@@ -119,3 +119,46 @@ func TestCollector_Multiple(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"c2-1", "c2-2"}, v2)
 }
+
+func TestCollector_SubmitAfterCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	c := NewCollector[string](ctx, 1)
+	c.Submit("fills the buffer")
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.Submit("waits for room")
+	}()
+	select {
+	case <-done:
+		t.Fatal("submitted to a full collector")
+	case <-time.After(10 * time.Millisecond):
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Submit still waits after the context is canceled")
+	}
+}
+
+func TestCollector_CancelIsReportedAfterClose(t *testing.T) {
+	for range 50 { // the closed channel and the canceled context are both ready, any of them can win
+		ctx, cancel := context.WithCancel(context.Background())
+		c := NewCollector[int](ctx, 1)
+		p := New[int](1, WorkerFunc[int](func(_ context.Context, v int) error {
+			c.Submit(v)
+			return nil
+		}))
+		require.NoError(t, p.Go(ctx))
+		cancel()
+		p.Submit(1) // lost in the pool, the collector doesn't see it
+		require.ErrorIs(t, p.Close(context.Background()), context.Canceled)
+		c.Close()
+
+		_, err := c.All()
+		require.ErrorIs(t, err, context.Canceled)
+	}
+}

@@ -50,7 +50,7 @@ func newCounterPool(ctx context.Context, workers int) *counterPool {
 	collector := pool.NewCollector[countData](ctx, workers) // collector to gather results, buffer size == workers
 	p := pool.New[stringData](workers, pool.WorkerFunc[stringData](func(_ context.Context, n stringData) error {
 		time.Sleep(time.Duration(rand.Intn(5)) * time.Millisecond) // simulate heavy work
-		count := strings.Count(inputStrings[n.idx], "a")           // use global var for logging only
+		count := strings.Count(inputStrings[n.idx], "a")           // data keeps the index only, the string is in the global var
 		if count > 2 {
 			// demonstrates filtering: only strings with >2 'a's passed to the next stage
 			collector.Submit(countData{idx: n.idx, count: count, ts: n.ts})
@@ -119,8 +119,9 @@ func ProcessStrings(ctx context.Context, inputs []string) ([]finalData, error) {
 			counter.WorkerGroup.Submit(stringData{idx: i, ts: time.Now()})
 			time.Sleep(time.Duration(rand.Intn(3)) * time.Millisecond)
 		}
-		// close pool and collector when all inputs are submitted
-		counter.WorkerGroup.Close(ctx)
+		// close pool and collector when all inputs are submitted. pools are closed without the cancellation of ctx,
+		// as Close has to wait for all workers: one submitting to a closed collector panics
+		counter.WorkerGroup.Close(context.WithoutCancel(ctx))
 		counter.Collector.Close()
 	}()
 
@@ -128,19 +129,25 @@ func ProcessStrings(ctx context.Context, inputs []string) ([]finalData, error) {
 	// we use goroutines to communicate between pools in a non-blocking way
 	go func() {
 		// pipe from counter to multiplier using collector's iterator
-		for v := range counter.Iter() { // iter will stop on completion of counter pool
+		for v, err := range counter.Iter() { // iter will stop on completion of counter pool
+			if err != nil { // canceled, reported by the iterator of the last pool too
+				break
+			}
 			multiplier.WorkerGroup.Submit(v)
 		}
-		multiplier.WorkerGroup.Close(ctx)
+		multiplier.WorkerGroup.Close(context.WithoutCancel(ctx))
 		multiplier.Collector.Close()
 	}()
 
 	go func() {
 		// pipe from multiplier to squares
-		for v := range multiplier.Iter() { // iter will stop on completion of multiplier pool
+		for v, err := range multiplier.Iter() { // iter will stop on completion of multiplier pool
+			if err != nil {
+				break
+			}
 			squares.WorkerGroup.Submit(v)
 		}
-		squares.WorkerGroup.Close(ctx)
+		squares.WorkerGroup.Close(context.WithoutCancel(ctx))
 		squares.Collector.Close()
 	}()
 
@@ -149,7 +156,10 @@ func ProcessStrings(ctx context.Context, inputs []string) ([]finalData, error) {
 	// iter will stop on completion of squares pool which is the last in the chain
 	// this is a blocking operation and will return when all pools are done
 	// we don't need to wait for each pool to finish explicitly, the iter handles it
-	for v := range squares.Iter() {
+	for v, err := range squares.Iter() {
+		if err != nil {
+			return nil, fmt.Errorf("failed to collect results: %w", err)
+		}
 		results = append(results, v)
 	}
 
@@ -159,7 +169,7 @@ func ProcessStrings(ctx context.Context, inputs []string) ([]finalData, error) {
 	return results, nil
 }
 
-// store input array in a global for logging purposes only
+// store input array in a global, workers read the strings from it by index
 var inputStrings []string
 
 func main() {

@@ -42,12 +42,17 @@ The example shows three key patterns:
 
 3. Pipeline Coordination:
    ```go
-   go func() {
-       pCounter.Wait(ctx)  // wait for first pool
-       pMulti.Close(ctx)   // close second pool
-       pSquares.Close(ctx) // close final pool
-       collector.Close()   // close collector
-   }()
+   // each pool closes the next one when all its workers are done
+   pCounter.WithPoolCompleteFn(func(ctx context.Context) error {
+       return pMulti.Close(ctx)
+   })
+   pMulti.WithPoolCompleteFn(func(ctx context.Context) error {
+       return pSquares.Close(ctx)
+   })
+   pSquares.WithPoolCompleteFn(func(ctx context.Context) error {
+       collector.Close()
+       return nil
+   })
    ```
 
 ## Data Flow Types
@@ -72,23 +77,21 @@ stringData {          countData {          multipliedData {        finalData {
 ## Example Output
 
 ```
-submitting: "alabama"
 counted 'a' in "alabama" -> 4, duration: 123ms
 multiplied: 4 -> 40 (src: "alabama", processing time: 234ms)
 squared: 40 -> 1600 (src: "alabama", processing time: 345ms)
 
-metrics:
-counter: processed:11, errors:0, workers:2
-multiplier: processed:6, errors:0, workers:4
-squares: processed:6, errors:0, workers:4
+Pool metrics:
+counter: [processed:1400, rate:2229.1/s, avg_latency:0s, proc:559ms, wait:7ms, init:0s, total:628ms, utilization:98.8%]
+multiplier: [processed:1100, rate:1751.6/s, avg_latency:1ms, proc:596ms, wait:13ms, init:0s, total:628ms, utilization:97.9%]
+squares: [processed:1100, rate:1751.6/s, avg_latency:1ms, proc:576ms, wait:520ms, init:0s, total:628ms, utilization:52.5%]
 ```
 
 ## Usage
 
 ```go
-res, err := ProcessStrings(context.Background(), []string{
-    "alabama", "california", "canada", "australia",
-})
+inputStrings = []string{"alabama", "california", "canada", "australia"} // workers log the strings from this global
+res, err := ProcessStrings(context.Background(), inputStrings)
 ```
 
 ## Important Notes
