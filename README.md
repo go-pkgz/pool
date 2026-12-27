@@ -456,6 +456,7 @@ p.Close(ctx)
 
 // Wait blocks until all processing is done.
 // Used by the consumer (receiver) of results.
+// Returns the errors of workers and completion callbacks, and an error if an interrupted Close leaves items unsent.
 p.Wait(ctx)   
 ```
 

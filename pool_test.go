@@ -2320,6 +2320,160 @@ func TestPool_CloseFlushDoesNotDeadlock(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestPool_WaitAfterInterruptedClose(t *testing.T) {
+	const lost = "failed to flush remaining items: context canceled"
+	tbl := []struct {
+		name             string
+		batchSize, items int
+		continueOnError  bool
+		fail             bool // the first item fails
+		failComplete     bool // the worker completion callback fails
+		stopFirst        bool // the pool stops before Close
+		err              string
+		processed        int32
+	}{
+		{name: "partial batch", batchSize: 10, items: 7, err: lost},
+		{name: "partial batch after a full one", batchSize: 5, items: 7, processed: 5, err: lost},
+		{name: "partial batch, continue on error", batchSize: 5, items: 7, processed: 5, continueOnError: true, fail: true,
+			err: "total errors: 1, last error: worker 0 failed: failed\n" + lost},
+		{name: "partial batch, pool stopped by an error after Close", batchSize: 5, items: 7, processed: 1, fail: true,
+			err: "total errors: 1, last error: worker 0 failed: failed\n" + lost},
+		{name: "partial batch, failed completion", batchSize: 5, items: 7, processed: 5, failComplete: true,
+			err: "total errors: 0, last error: complete worker func for 0 failed: failed\n" + lost},
+		{name: "partial batch, pool stopped by an error", batchSize: 5, items: 7, processed: 1, fail: true, stopFirst: true,
+			err: "total errors: 1, last error: worker 0 failed: failed"},
+		{name: "partial batch, pool canceled", batchSize: 10, items: 7, stopFirst: true, err: "total errors: 0, last error: context canceled"},
+		{name: "no partial batch", batchSize: 5, items: 5, processed: 5},
+		{name: "no items", batchSize: 5},
+		{name: "no batches", batchSize: 0, items: 5, processed: 5},
+	}
+	for _, tt := range tbl {
+		t.Run(tt.name, func(t *testing.T) {
+			failed := errors.New("failed")
+			release := make(chan struct{})
+			var processed atomic.Int32
+			p := New[int](1, WorkerFunc[int](func(context.Context, int) error {
+				<-release
+				if processed.Add(1) == 1 && tt.fail {
+					return failed
+				}
+				return nil
+			})).WithBatchSize(tt.batchSize).WithWorkerChanSize(5).WithWorkerCompleteFn(func(context.Context, int, Worker[int]) error {
+				if tt.failComplete {
+					return failed
+				}
+				return nil
+			})
+			if tt.continueOnError {
+				p.WithContinueOnError()
+			}
+			poolCtx, cancelPool := context.WithCancel(context.Background())
+			defer cancelPool()
+			require.NoError(t, p.Go(poolCtx))
+			for i := range tt.items {
+				p.Submit(i)
+			}
+
+			if tt.stopFirst {
+				if tt.fail {
+					close(release)
+				} else {
+					cancelPool()
+				}
+				<-p.ctx.Done()
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			require.Equal(t, context.Canceled, p.Close(ctx))
+			if !tt.stopFirst {
+				close(release)
+			}
+
+			for range 2 { // the same result for every caller
+				err := p.Wait(context.Background())
+				if tt.err == "" {
+					require.NoError(t, err)
+					continue
+				}
+				require.EqualError(t, err, tt.err)
+				if tt.fail || tt.failComplete {
+					require.ErrorIs(t, err, failed)
+				}
+			}
+			assert.Equal(t, tt.processed, processed.Load())
+		})
+	}
+}
+
+func TestPool_CloseInterruptedDuringCompletionOfFailedPool(t *testing.T) {
+	submitted, completing, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	p := New[int](1, WorkerFunc[int](func(context.Context, int) error {
+		<-submitted
+		return errors.New("failed")
+	})).WithBatchSize(2).WithPoolCompleteFn(func(context.Context) error {
+		close(completing)
+		<-release
+		return nil
+	})
+	require.NoError(t, p.Go(context.Background()))
+	for i := range 3 {
+		p.Submit(i)
+	}
+	close(submitted)
+	<-completing
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.Equal(t, context.Canceled, p.Close(ctx))
+	close(release)
+	require.EqualError(t, p.Wait(context.Background()), "total errors: 1, last error: worker 0 failed: failed")
+}
+
+func TestPool_WaitAfterCloseTimeout(t *testing.T) {
+	tbl := []struct {
+		name  string
+		items int // one batch of two items is with the worker, the channel has room for one more
+		err   string
+	}{
+		{name: "last batch waits for room", items: 5, err: "failed to flush remaining items: context deadline exceeded"},
+		{name: "last batch is queued", items: 3},
+	}
+	for _, tt := range tbl {
+		t.Run(tt.name, func(t *testing.T) {
+			started, release := make(chan struct{}), make(chan struct{})
+			var processed atomic.Int32
+			p := New[int](1, WorkerFunc[int](func(_ context.Context, v int) error {
+				if v == 0 {
+					close(started)
+				}
+				<-release
+				processed.Add(1)
+				return nil
+			})).WithBatchSize(2).WithWorkerChanSize(1)
+			require.NoError(t, p.Go(context.Background()))
+			for i := range tt.items {
+				p.Submit(i)
+			}
+			<-started
+
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			require.Equal(t, context.DeadlineExceeded, p.Close(ctx))
+			close(release)
+
+			err := p.Wait(context.Background())
+			if tt.err == "" {
+				require.NoError(t, err)
+				assert.Equal(t, int32(tt.items), processed.Load())
+				return
+			}
+			require.EqualError(t, err, tt.err)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			assert.Equal(t, int32(tt.items-1), processed.Load())
+		})
+	}
+}
+
 func TestPool_WorkerCompleteFnErrorWithExistingError(t *testing.T) {
 	workerErr := errors.New("worker error")
 	completeErr := errors.New("complete callback error")

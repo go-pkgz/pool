@@ -51,10 +51,11 @@ type WorkerGroup[T any] struct {
 
 	// errors of the workers if the pool continues on error. not returned to the errgroup, which would
 	// cancel the other workers on the first one. read once eg.Wait has returned
-	errsMu    sync.Mutex
-	totalErrs int   // number of failed items
-	lastErr   error // error of the last failed item
-	finishErr error // errors of workerCompleteFn
+	errsMu    sync.Mutex // guards flushErr too
+	totalErrs int        // number of failed items
+	lastErr   error      // error of the last failed item
+	finishErr error      // errors of workerCompleteFn
+	flushErr  error      // set if Close was interrupted and lost items of a running pool
 
 	sendMu sync.Mutex
 }
@@ -450,15 +451,18 @@ func (c completionCtx) Value(key any) any {
 	return c.Context.Value(key)
 }
 
-// waitWorkers waits for all workers and combines worker and completion errors.
+// waitWorkers waits for all workers and combines worker, completion and flush errors.
 func (p *WorkerGroup[T]) waitWorkers() error {
 	err := p.eg.Wait()
+	p.errsMu.Lock() // workers of a stopped pool don't wait for Close
+	flushErr := p.flushErr
+	p.errsMu.Unlock()
 	if p.continueOnError {
 		if err = joinErrors(p.lastErr, p.finishErr, err); err != nil {
 			err = fmt.Errorf("total errors: %d, last error: %w", p.totalErrs, err)
 		}
 	}
-	return joinErrors(err, p.completeErr)
+	return joinErrors(err, p.completeErr, flushErr)
 }
 
 // joinErrors joins errors like errors.Join, but returns a lone error as is, a join of one would
@@ -478,6 +482,13 @@ func joinErrors(errs ...error) error {
 // Workers must respect either the context or channel closure to exit cleanly.
 func (p *WorkerGroup[T]) Close(ctx context.Context) error {
 	ctxErr := p.flushAccumulators(ctx)
+	lost := ctxErr != nil && slices.ContainsFunc(p.accumulators, func(items []T) bool { return len(items) > 0 })
+	running := p.activeWorkers.Load() > 0 && p.callerCtx.Err() == nil && p.ctx.Err() == nil
+	if lost && running { // a stopped pool returns its own error from Wait
+		p.errsMu.Lock()
+		p.flushErr = fmt.Errorf("failed to flush remaining items: %w", ctxErr)
+		p.errsMu.Unlock()
+	}
 
 	// always close channels to allow workers to exit
 	close(p.sharedCh)
@@ -538,7 +549,8 @@ func (p *WorkerGroup[T]) flushAccumulators(ctx context.Context) error {
 	return nil
 }
 
-// Wait till all workers completed.
+// Wait till all workers completed. Returns the errors of workers and completion callbacks, and an error
+// if Close was interrupted before it could queue all remaining batches.
 // Respects context cancellation and timeouts.
 func (p *WorkerGroup[T]) Wait(ctx context.Context) error {
 	if ctx.Err() != nil {
