@@ -211,12 +211,8 @@ func (p *WorkerGroup[T]) Submit(v T) {
 
 	p.accumulators[id] = append(p.accumulators[id], v)
 	batch := p.accumulators[id]
-	select {
-	case <-p.ctx.Done(): // a ready worker may still take a partial batch
-	default:
-		if len(batch) < p.batchSize {
-			return
-		}
+	if len(batch) < p.batchSize {
+		return
 	}
 
 	select {
