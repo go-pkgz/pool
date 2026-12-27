@@ -2477,9 +2477,6 @@ func TestPool_SubmitAfterCancel(t *testing.T) {
 			sending, done := make(chan struct{}), make(chan struct{})
 			submitCtx := &submitContext{Context: p.ctx, sending: sending}
 			submitCtx.checks.Store(2)
-			if tt.batchSize > 0 {
-				submitCtx.checks.Store(3) // one more to decide if the batch is sent
-			}
 			p.ctx = submitCtx
 			go func() {
 				defer close(done)
