@@ -136,6 +136,69 @@ func TestPool_ContextCancellation(t *testing.T) {
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
+func TestPool_NoMoreItemsAfterCancellation(t *testing.T) {
+	tbl := []struct {
+		name             string
+		batchSize, items int
+		continueOnError  bool
+	}{
+		{name: "rest of a batch", batchSize: 10, items: 10},
+		{name: "rest of a batch, continue on error", batchSize: 10, items: 10, continueOnError: true},
+		{name: "queued batches", batchSize: 1, items: 20},
+		{name: "queued items", batchSize: 0, items: 20},
+		{name: "queued items, continue on error", batchSize: 0, items: 20, continueOnError: true},
+	}
+	for _, tt := range tbl {
+		t.Run(tt.name, func(t *testing.T) {
+			for range 20 { // a worker picks at random between the cancellation and an item that is ready
+				ctx, cancel := context.WithCancel(context.Background())
+				submitted := make(chan struct{})
+				var processed atomic.Int32
+				p := New[int](1, WorkerFunc[int](func(context.Context, int) error {
+					<-submitted
+					processed.Add(1)
+					cancel()
+					return nil
+				})).WithBatchSize(tt.batchSize).WithWorkerChanSize(tt.items)
+				if tt.continueOnError {
+					p.WithContinueOnError()
+				}
+				require.NoError(t, p.Go(ctx))
+				for i := range tt.items {
+					p.Submit(i)
+				}
+				close(submitted)
+				require.EqualError(t, p.Close(context.Background()), "total errors: 0, last error: context canceled")
+				require.Equal(t, int32(1), processed.Load(), "items processed")
+				assert.Equal(t, 1, p.Metrics().GetStats().Processed)
+			}
+		})
+	}
+}
+
+func TestPool_NoMoreItemsAfterPeerFailure(t *testing.T) {
+	var processed atomic.Int32
+	started := make(chan struct{})
+	p := New[string](2, WorkerFunc[string](func(ctx context.Context, v string) error {
+		if v == "b" {
+			<-started
+			return errors.New("failed")
+		}
+		if processed.Add(1) == 1 {
+			close(started)
+		}
+		<-ctx.Done() // canceled by the failure of the other worker
+		return nil
+	})).WithBatchSize(5).WithChunkFn(func(v string) string { return v }) // "a" and "b" go to different workers
+	require.NoError(t, p.Go(context.Background()))
+	for range 5 {
+		p.Submit("a")
+	}
+	p.Submit("b")
+	require.EqualError(t, p.Close(context.Background()), "total errors: 1, last error: worker 1 failed: failed")
+	assert.Equal(t, int32(1), processed.Load(), "items processed by the worker that didn't fail")
+}
+
 func TestPool_StatefulWorker(t *testing.T) {
 	type statefulWorker struct {
 		count int
@@ -1783,8 +1846,10 @@ func TestPool_PoolCompletion(t *testing.T) {
 			var completeCalled atomic.Bool
 
 			ctx, cancel := context.WithCancel(context.Background())
+			failed := make(chan struct{})
 			p := New[int](1, WorkerFunc[int](func(_ context.Context, v int) error {
 				if v == 0 {
+					close(failed)
 					return errFailed
 				}
 				return nil
@@ -1797,6 +1862,7 @@ func TestPool_PoolCompletion(t *testing.T) {
 			for i := range items / 2 {
 				p.Submit(i)
 			}
+			<-failed // the worker processes no item after the cancellation
 			cancel()
 			for i := items / 2; i < items; i++ {
 				p.Submit(i) // dropped, the pool context is already cancelled
