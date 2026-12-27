@@ -148,6 +148,7 @@ type Collector[V any] struct {
 - `WithContinueOnError()`: accumulates errors, returns last error with total count
 - Worker completion callbacks only run if no error or `continueOnError` is set
 - Pool completion callback runs when last worker finishes (skipped only when the context passed to `Go` was cancelled; still runs on `context.DeadlineExceeded` and after a worker error). Its context takes cancellation, deadline and cause from the context passed to `Go` and values from the worker context; its error is kept in `completeErr` and joined to the worker error in `waitWorkers`
+- If an interrupted `Close` leaves items unsent while the pool is still running, `Close` stores the wrapped context error in `flushErr` and `waitWorkers` joins it with the pool errors. If the pool has already stopped, `Close` returns its context error without adding it to the pool result
 
 ### Key Implementation Details
 
