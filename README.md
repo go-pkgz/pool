@@ -213,6 +213,7 @@ How batching works:
 2. Full batch is sent to worker as a single channel operation
 3. Worker processes each item in the batch sequentially
 4. Last batch may be smaller if items don't divide evenly
+5. After a cancellation or an error that stops the pool, a worker finishes its current item and skips the rest of the batch
 
 When to use batching:
 - High-volume processing where channel operations are a bottleneck

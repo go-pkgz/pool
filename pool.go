@@ -318,6 +318,9 @@ func (p *WorkerGroup[T]) workerProc(wCtx context.Context, r workerRequest[T]) fu
 
 		processItem := func(v T) error {
 			r.m.AddWaitTime(r.id, time.Since(lastActivity))
+			if err := wCtx.Err(); err != nil {
+				return err // an item can win the select over cancellation
+			}
 			end := r.m.StartTimer(r.id, metrics.TimerProc)
 			err := worker.Do(wCtx, v)
 			end()
@@ -330,6 +333,9 @@ func (p *WorkerGroup[T]) workerProc(wCtx context.Context, r workerRequest[T]) fu
 			end := r.m.StartTimer(r.id, metrics.TimerProc)
 			var err error
 			for _, v := range items {
+				if err = wCtx.Err(); err != nil {
+					break
+				}
 				if err = recordResult(worker.Do(wCtx, v)); err != nil {
 					break
 				}
