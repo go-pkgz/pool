@@ -28,7 +28,7 @@ func Retry[T any](maxAttempts int, baseDelay time.Duration) pool.Middleware[T] {
 		return pool.WorkerFunc[T](func(ctx context.Context, v T) error {
 			var lastErr error
 			for attempt := range maxAttempts {
-				// Both the backoff timer and cancellation may be ready at once.
+				// both the backoff timer and cancellation may be ready at once
 				if err := ctx.Err(); err != nil {
 					return err
 				}

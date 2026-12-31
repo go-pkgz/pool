@@ -65,7 +65,7 @@ func TestRetry(t *testing.T) {
 	})
 }
 
-func TestRetryAlreadyCanceled(t *testing.T) {
+func TestRetry_AlreadyCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -78,6 +78,23 @@ func TestRetryAlreadyCanceled(t *testing.T) {
 	err := Retry[string](3, time.Millisecond)(worker).Do(ctx, "test")
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Zero(t, calls)
+}
+
+// the backoff timer could win over a cancellation, and the worker was called again
+func TestRetry_CanceledDuringAttempt(t *testing.T) {
+	for range 100 {
+		ctx, cancel := context.WithCancel(context.Background())
+		calls := 0
+		worker := pool.WorkerFunc[string](func(context.Context, string) error {
+			calls++
+			cancel()
+			return errors.New("temporary error")
+		})
+
+		err := Retry[string](3, time.Nanosecond)(worker).Do(ctx, "test")
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 1, calls, "should not call the worker after cancellation")
+	}
 }
 
 func TestTimeout(t *testing.T) {
