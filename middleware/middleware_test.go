@@ -65,6 +65,21 @@ func TestRetry(t *testing.T) {
 	})
 }
 
+func TestRetryAlreadyCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	calls := 0
+	worker := pool.WorkerFunc[string](func(context.Context, string) error {
+		calls++
+		return nil
+	})
+
+	err := Retry[string](3, time.Millisecond)(worker).Do(ctx, "test")
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Zero(t, calls)
+}
+
 func TestTimeout(t *testing.T) {
 	t.Run("allows fast operations", func(t *testing.T) {
 		worker := pool.WorkerFunc[string](func(_ context.Context, v string) error {
